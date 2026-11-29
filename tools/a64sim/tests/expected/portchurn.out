@@ -1,0 +1,7 @@
+in-transit send right becomes dead after receive destruction
+unsent COPY_SEND/MAKE_SEND destroys preserve the original send right
+send copies: 128 COPY_SEND/MAKE_SEND/MOVE_SEND destroys preserve rights; no-senders count=130
+send-possible: unarmed quiet; replace/arm/cancel/port-deleted correct
+port lifecycle round 1: allocate/mod_refs/destruct/MIG reply OK
+port lifecycle round 2: allocate/mod_refs/destruct/MIG reply OK
+port lifecycle round 3: allocate/mod_refs/destruct/MIG reply OK

@@ -11,7 +11,10 @@
   versions); each link of the image's listing (`7z l -slt`) is made again;
 - absolute links (/System/Library/...) point into the runtime and are made relative to the link inside RuntimeRoot.
 The runtime is Apple's and stays out of the repository (runtimes/ is gitignored)."""
-import os, subprocess, sys
+import os, shutil, subprocess, sys
+
+# 7-Zip is `7z` in Linux distributions, `7zz` from Homebrew
+SEVEN = shutil.which("7z") or shutil.which("7zz") or "7z"
 
 def dmg_of(p):
     if os.path.isdir(p):
@@ -21,7 +24,7 @@ def dmg_of(p):
     return p
 
 def links(dmg):
-    out = subprocess.run(["7z", "l", "-slt", dmg], capture_output=True, text=True, errors="surrogateescape").stdout
+    out = subprocess.run([SEVEN, "l", "-slt", dmg], capture_output=True, text=True, errors="surrogateescape").stdout
     path = None
     for line in out.splitlines():
         if line.startswith("Path = "):
@@ -40,7 +43,7 @@ def main():
     dmg, out = dmg_of(args[0]), args[1]
     if not check and not links_only:
         os.makedirs(out, exist_ok=True)
-        r = subprocess.run(["7z", "x", "-y", "-snld", "-o" + out, dmg])
+        r = subprocess.run([SEVEN, "x", "-y", "-snld", "-o" + out, dmg])
         # 1 = warnings; 2 also when the only errors are "Dangerous link via another link was ignored" (7-Zip 26:
         # 6 links; earlier versions wrote 80 as empty files). Those links are made below either way.
         if r.returncode not in (0, 1, 2):

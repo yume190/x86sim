@@ -1,0 +1,20 @@
+thread name: set=0 get=0 name=launchops
+thread name short: get=0 truncated=1
+thread sched: get=0 policy=1 priority=31
+thread sched set: 0
+frame: next=1 retaddr=1
+task threads: kr=0 found_self=1
+thread state64: kr=0 count=68 sp=1 pc=1
+thread unified: kr=0 count=70 flavor=6 words=68
+thread neon: kr=0 count=132
+thread state short: kr=4 count=0
+bootstrap copies: same=1 refs=1
+task name: kr=0 valid=1 audit=0 pid=1
+timer create: valid=1
+timer arm: 0
+timer receive: kr=0 size=48 id=0 local=1
+timer cancel: kr=0 armed=1
+timer canceled receive: 10004003
+timer destroy: 0
+reply destruction: destroy=0 receive=10004006
+new session: spawn=0 exited=1 status=9

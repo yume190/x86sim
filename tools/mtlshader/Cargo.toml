@@ -1,0 +1,30 @@
+[package]
+name = "mtlshader"
+version = "0.1.0"
+edition = "2021"
+description = "Phase 4 experiment: can real Apple metallib shaders reach WebGPU (WGSL) and execute on wgpu?"
+publish = false
+
+[lib]
+name = "mtlshader"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mtlshader-report"
+path = "src/bin/report.rs"
+
+[[bin]]
+name = "mtlshader-diag"
+path = "src/bin/diag.rs"
+
+[dependencies]
+# AIR -> SPIR-V translator: x86Sim's fork, pinned by the parent repo's submodule
+# (external/metal2vulkan @ f0aab404d0e3e183698e98c9ac1a41deccbce79a). Needs `git submodule update --init external/metal2vulkan`.
+metal2vulkan = { path = "../../external/metal2vulkan/crates/metal2vulkan" }
+naga = { version = "30", features = ["spv-in", "wgsl-in", "wgsl-out"] }
+wgpu = { version = "30" }
+pollster = "1"
+bytemuck = "1"
+serde_json = "1"
+
+[workspace]

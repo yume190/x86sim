@@ -1,0 +1,50 @@
+main: kr=0 port=1
+version: private symbol unavailable
+match IOPlatformExpertDevice: 1
+class: kr=0 matches=1
+property IOPlatformUUID: present=1 string=1 data=0
+property IOPlatformSerialNumber: present=1 string=1 data=0
+property model: present=1 string=0 data=1
+property manufacturer: present=1 string=0 data=1
+property region-info: present=1 string=0 data=1 hex=54412f4100000000000000000000000000000000000000000000000000000000
+property ane-type: present=0 string=0 data=0
+property boot-args: present=0 string=0 data=0
+property a64sim-no-property: present=0 string=0 data=0
+properties: kr=0 dictionary=1 uuid=1 ane=0
+release: 0
+match IODTNVRAM: 1
+class: kr=0 matches=1
+property IOPlatformUUID: present=0 string=0 data=0
+property IOPlatformSerialNumber: present=0 string=0 data=0
+property model: present=0 string=0 data=0
+property manufacturer: present=0 string=0 data=0
+property region-info: present=0 string=0 data=0
+property ane-type: present=0 string=0 data=0
+property boot-args: present=0 string=0 data=0
+property a64sim-no-property: present=0 string=0 data=0
+properties: kr=0 dictionary=1 uuid=0 ane=0
+release: 0
+match a64sim-nonexistent-service: 0
+path IOPower:/IOPowerConnection/IOPMrootDomain: found=1 kr=0 class=1
+path IODeviceTree:/product: found=1 kr=0 class=1
+path IODeviceTree:/filesystems: found=0
+iterator: kr=0 valid=1
+iterator next: first=1 end=0
+iterator reset: next=1 same=1
+notification: kr=0 iterator=1 next=0
+notification existing: kr=0 iterator=1 first=1 class=1 end=0
+notification reset: next=0
+search ane-type options=0: present=0 data=0
+search ane-type options=1: present=1 data=1 size=4 hex=e0000000
+search ane-type options=2: present=0 data=0
+search ane-type options=3: present=0 data=0
+raw region-info cap=32: kr=0 size=32 hex=54412f4100000000000000000000000000000000000000000000000000000000
+raw region-info cap=4: kr=3758097087 size=4 hex=a5a5a5a5
+raw IOPlatformUUID: kr=0 matches=1
+raw IOPlatformSerialNumber: kr=0 matches=1
+raw hid-workgroup-interval cap=4: kr=3758097086 size=4 hex=a5a5a5a5
+power open: kr=0 connection=1
+power service: kr=3758097095 found=0 class=0
+power close: kr=0
+power interest: kr=0 notification=1
+platform open: kr=3758097090 connection=0

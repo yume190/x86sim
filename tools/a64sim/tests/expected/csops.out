@@ -1,0 +1,47 @@
+self status: r=0 errno=0 flags=22000201
+self cdhash: r=0 errno=0 matches=1 tail=1
+self cdhash short: r=-1 errno=22 untouched=1
+self cdhash long: r=-1 errno=22 untouched=1
+self ent7 header: r=0 errno=0 magic=0 length=0 empty=1
+self ent7 full: r=0 errno=0 magic=0 length=0 empty=1
+self ent16 header: r=0 errno=0 magic=0 length=0 empty=1
+self ent16 full: r=0 errno=0 magic=0 length=0 empty=1
+self identity: r=0 errno=0 magic=0 length=55 name=1
+self identity header: r=-1 errno=34 magic=0 length=55 payload_untouched=1
+self team: r=-1 errno=2 untouched=1
+self audit status: r=0 errno=0 flags=22000201
+self audit XML: r=0 errno=0 magic=0 length=0 empty=1
+self stale token: r=-1 errno=3
+spawn Apple client: 0
+Apple child status: r=0 errno=0 flags=26004201
+Apple child cdhash: r=0 errno=0 matches=1 tail=1
+Apple child cdhash short: r=-1 errno=22 untouched=1
+Apple child cdhash long: r=-1 errno=22 untouched=1
+Apple child ent7 header: r=-1 errno=34 magic=fade7171 length=696 empty=0
+Apple child ent7 full: r=0 errno=0 magic=fade7171 length=696 empty=0 sha256=11f42bd9997deac58b8e2dccf132f7128164ff387d9be60f97784609f3a0187a
+Apple child ent16 header: r=-1 errno=34 magic=0 length=15 empty=0
+Apple child ent16 full: r=0 errno=0 magic=fade7172 length=15 empty=0 sha256=1306d4645bb1cd4a611d6da77f4d4bc5fabe70765c7769ef05bcb8d8279aec8d
+Apple child identity: r=0 errno=0 magic=0 length=28 name=1
+Apple child identity header: r=-1 errno=34 magic=0 length=28 payload_untouched=1
+Apple child team: r=-1 errno=2 untouched=1
+Apple child audit status: r=0 errno=0 flags=26004201
+Apple child audit XML: r=0 errno=0 magic=fade7171 length=696 empty=0
+Apple child stale token: r=-1 errno=3
+suspended child killed: 1
+spawn entitlement client: 0
+lsd child status: r=0 errno=0 flags=26004201
+lsd child cdhash: r=0 errno=0 matches=1 tail=1
+lsd child cdhash short: r=-1 errno=22 untouched=1
+lsd child cdhash long: r=-1 errno=22 untouched=1
+lsd child ent7 header: r=-1 errno=34 magic=fade7171 length=4003 empty=0
+lsd child ent7 full: r=0 errno=0 magic=fade7171 length=4003 empty=0 sha256=99b42500d369247bed2faa3f395320144a44103f5e687d1334c351b89c9472f8
+lsd child ent16 header: r=-1 errno=34 magic=0 length=15 empty=0
+lsd child ent16 full: r=0 errno=0 magic=fade7172 length=15 empty=0 sha256=1306d4645bb1cd4a611d6da77f4d4bc5fabe70765c7769ef05bcb8d8279aec8d
+lsd child identity: r=0 errno=0 magic=0 length=22 name=1
+lsd child identity header: r=-1 errno=34 magic=0 length=22 payload_untouched=1
+lsd child team: r=-1 errno=2 untouched=1
+lsd child audit status: r=0 errno=0 flags=26004201
+lsd child audit XML: r=-1 errno=34 magic=fade7171 length=4003 empty=0
+lsd child stale token: r=-1 errno=3
+suspended child killed: 1
+missing: r=-1 errno=3

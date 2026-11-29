@@ -1,0 +1,15 @@
+get            -1 errno 3
+  id untouched 1
+info(uid)      -1 errno 1
+info(99)       -1 errno 1
+pidinfo(self)  -1 errno 3
+getpath        -1 errno 1
+find(uid)      -1 errno 3
+  found 0
+find(name)     -1 errno 3
+  found 0
+find_by_type   -1 errno 3
+  found 0
+alloc          -1 errno 1
+palloc         -1 errno 1
+dealloc        -1 errno 1

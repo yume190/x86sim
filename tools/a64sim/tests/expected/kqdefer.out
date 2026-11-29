@@ -1,0 +1,42 @@
+qos oneshot add: error=0
+qos oneshot delivery: n=1 delete=0 oneshot=1 dispatch2=1 fflags=3238002706 data=0 identity=1
+qos oneshot owner delete-enable: error=0
+qos oneshot missing delete: error=2
+qos enabled add: error=0
+qos enabled delete-enable: error=0
+qos enabled after delete: n=0 delete=0 oneshot=0 dispatch2=0 fflags=0 data=0 identity=0
+qos enabled missing delete: error=2
+qos plain enabled add: error=0
+qos plain enabled delete: error=0
+qos plain enabled missing: error=2
+qos disabled add: error=0
+qos disabled delete: error=36
+qos deferred touch-trigger: error=0
+qos deferred disable: error=0
+qos deferred add-disable: error=0
+qos deferred disabled: n=0 delete=0 oneshot=0 dispatch2=0 fflags=0 data=0 identity=0
+qos deferred enable: error=0
+qos deferred delete delivery: n=1 delete=1 oneshot=1 dispatch2=1 fflags=0 data=0 identity=1
+qos deferred missing delete: error=2
+qos oneshot deferred add: error=0
+qos oneshot deferred delivery: n=1 delete=0 oneshot=1 dispatch2=1 fflags=3238002774 data=0 identity=1
+qos oneshot plain delete: error=36
+qos oneshot repeated delete: error=36
+qos oneshot deferred touch: error=0
+qos oneshot deferred disable: error=0
+qos oneshot deferred add: error=0
+qos oneshot deferred enable: error=0
+qos oneshot delete delivery: n=1 delete=1 oneshot=1 dispatch2=1 fflags=0 data=0 identity=1
+qos oneshot final missing: error=2
+id enabled add: error=0
+id enabled delete-enable: error=0
+id enabled missing delete: error=2
+id disabled add: error=0
+id disabled delete: error=36
+id deferred touch: error=0
+id deferred disable: error=0
+id deferred add-disable: error=0
+id deferred owner delete-enable: error=0
+id deferred missing delete: error=2
+dispatch mach-recv idle cancel: received=0 cancelled=1
+dispatch mach-recv handler cancel: received=42 cancelled=1

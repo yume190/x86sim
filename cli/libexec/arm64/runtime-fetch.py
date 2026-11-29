@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -145,7 +146,9 @@ def fetch(build):
     if not dmgs:
         sys.exit(f"runtime-fetch: no disk image in {out}")
     dmg = max(dmgs, key=os.path.getsize)
-    subprocess.run(["7z", "x", "-snld", "-y", "-o" + os.path.join(dst, "extracted"), dmg], stdout=subprocess.DEVNULL)
+    # 7-Zip is `7z` in Linux distributions, `7zz` from Homebrew
+    seven = shutil.which("7z") or shutil.which("7zz") or "7z"
+    subprocess.run([seven, "x", "-snld", "-y", "-o" + os.path.join(dst, "extracted"), dmg], stdout=subprocess.DEVNULL)
     rr = os.path.join("extracted/Library/Developer/CoreSimulator/Profiles/Runtimes", f"{name} {version}.simruntime",
                       "Contents/Resources/RuntimeRoot")
     if not os.path.isdir(os.path.join(dst, rr)):

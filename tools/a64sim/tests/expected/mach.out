@@ -1,0 +1,11 @@
+simple: kr=0 id=1234 size=88 data=hello mach local_is_port=1 bits=0x1112 trailer=52 pid_ok=1
+reply: kr=0 id=1235 data=reply local_is_reply=1 bits=0x1200
+timeout: 0x10004003
+too large: 0x10004004 then 0x10004003; large: 0x10004004 need=88 then 0 id=8
+complex: kr=0 id=42 complex=1 count=3 port_same=1 disp=17 ool_size=100000 ool_ok=1 ool_moved=1 ports=3 same=1,1,1 refs=5
+no senders: kr=0 id=70 mscount=1 prev_null=1
+dead name: kr=0 sot=18 id=72 names_so=1 dead=1
+port set: kr=0 first=71 from_b=1 second=72 from_a=1
+blocked receive: 88
+dispatch source: wait=0 id=99
+rpc: kr=0 id=600 data=pong

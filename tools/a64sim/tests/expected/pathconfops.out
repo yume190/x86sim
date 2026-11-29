@@ -1,0 +1,19 @@
+path 4: value=255 errno=33
+fd 4: value=255 errno=33
+path 5: value=1024 errno=33
+fd 5: value=1024 errno=33
+path 11: value=0 errno=33
+fd 11: value=0 errno=33
+path 12: value=1 errno=33
+fd 12: value=1 errno=33
+path 17: value=1 errno=33
+fd 17: value=1 errno=33
+path 24: value=255 errno=33
+fd 24: value=255 errno=33
+path 19: value=0 errno=33
+fd 19: value=0 errno=33
+path 21: value=65536 errno=33
+fd 21: value=65536 errno=33
+missing: value=-1 errno=2
+selector: value=-1 errno=22
+bad fd: value=-1 errno=9

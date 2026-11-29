@@ -1,0 +1,6 @@
+pid path: ok=1 errno=0 path=1 length=1
+audit path: ok=1 errno=0 path=1 length=1
+stale token: n=0 errno=3 untouched=1
+short buffer: n=0 errno=12 untouched=1
+large buffer: n=0 errno=84
+missing pid: n=0 errno=3

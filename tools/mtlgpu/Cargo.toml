@@ -1,0 +1,29 @@
+[package]
+name = "mtlgpu"
+version = "0.1.0"
+edition = "2021"
+description = "Metal-like graphics compatibility layer over wgpu with a portable host-call boundary"
+
+[lib]
+name = "mtlgpu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mtlgpu-demo"
+path = "src/bin/demo.rs"
+
+[[bin]]
+name = "mtlgpu-bench"
+path = "src/bin/bench.rs"
+
+[dependencies]
+wgpu = "30"
+pollster = "1"
+winit = "0.30"
+png = "0.18"
+bytemuck = "1"
+
+[profile.release]
+debug = false
+
+[workspace]

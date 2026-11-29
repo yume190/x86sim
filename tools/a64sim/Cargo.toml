@@ -1,0 +1,17 @@
+[package]
+name = "a64sim"
+version = "0.1.0"
+edition = "2021"
+description = "Runs arm64 iOS-simulator Mach-Os (Apple's dyld_sim and dyld shared cache) translated to WebAssembly (memory64) while they run"
+build = "build.rs"
+
+[dependencies]
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation", "cache"] }
+libc = "0.2"
+# code-directory hashes (csops CS_OPS_CDHASH), already in Cargo.lock through wasmtime
+sha2 = "0.10"
+
+[profile.release]
+debug = false
+
+[workspace]

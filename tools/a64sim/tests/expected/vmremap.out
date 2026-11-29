@@ -1,0 +1,11 @@
+remap copy=1: kr 0, page aligned 1, prot cur 1 max 1, contents "before"
+  after a write to the source: "before"
+  after a write to the remap: source "source"
+  vm_remap fixed: kr 0, contents "source"
+remap copy=0: kr 0, page aligned 1, prot cur 1 max 1, contents "before"
+  after a write to the source: "source"
+  after a write to the remap: source "alias"
+  vm_remap fixed: kr 0, contents "alias"
+block IMP called directly: 42
+block IMP as a method: 45
+300th block IMP: 300

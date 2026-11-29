@@ -1,0 +1,11 @@
+too many: 4
+register: 0
+spawn: 0 pid_ok=1
+watch: 0
+clear parent: 0
+exec event: n=1 pid=1 note=1
+message: kr=0 id=91 count=3 padding=1 refs=1
+null descriptor: name=0 disposition=17
+exit event: n=1 pid=1 filter=-5 eof=1 oneshot=1 clear=1 notes=84000000 status=1792
+wait: same=1 exited=1 status=7
+oneshot removed: 0

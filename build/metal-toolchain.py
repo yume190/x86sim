@@ -108,13 +108,14 @@ def fetch(build):
     if not dmgs:
         sys.exit("metal-toolchain: no disk image in the archive")
     dmg = max(dmgs, key=os.path.getsize)
-    listing = subprocess.run(["7z", "l", "-slt", dmg], capture_output=True, text=True).stdout
+    seven = shutil.which("7z") or shutil.which("7zz") or "7z"  # Linux distributions: 7z; Homebrew: 7zz
+    listing = subprocess.run([seven, "l", "-slt", dmg], capture_output=True, text=True).stdout
     tc = sorted({ln[7:].split("/bin/metal")[0] for ln in listing.splitlines()
                  if ln.startswith("Path = ") and ln.endswith("/bin/metal") and "/usr/metal/" in ln})
     if not tc:
         sys.exit("metal-toolchain: no usr/metal/<n>/bin/metal in the image")
     ex = os.path.join(work, "x")
-    subprocess.run(["7z", "x", "-snld", "-y", "-o" + ex, dmg] + [tc[0] + "/" + k for k in KEEP] + ["-r"],
+    subprocess.run([seven, "x", "-snld", "-y", "-o" + ex, dmg] + [tc[0] + "/" + k for k in KEEP] + ["-r"],
                    check=True, stdout=subprocess.DEVNULL)
     shutil.rmtree(dst, ignore_errors=True)
     shutil.move(os.path.join(ex, tc[0]), dst)

@@ -1,0 +1,4 @@
+faccessat missing: result=-1 errno=2 effective=-1 errno=2
+atomic create: success=1 contents=1 access=1
+atomic replace: success=1 contents=1
+faccessat symlink: follow=-1 errno=2 nofollow=0

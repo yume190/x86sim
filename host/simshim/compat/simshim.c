@@ -114,9 +114,15 @@ DYLD_INTERPOSE(shim_IOAllowPowerChange, IOAllowPowerChange)
 // then refuses it). Route those ops through csops; the audit token names the same pid.
 // Platforms 1: the same libSystem symbol under another name (tvOS/watchOS headers mark syscall() unavailable)
 extern int x86sim_syscall(int, ...) __asm("_syscall");
+// X86SIM_NATIVE_CSOPS=1 (a64sim): no Darling underneath; its csops / csops_audittoken answer entitlement ops as the
+// kernel does, so they are left alone (the raw syscall 169 returns the code signature's own entitlements, not the
+// __TEXT,__entitlements blob the simulator's csops gives)
 static int is_entitlements_op(unsigned int ops)
 {
-	return ops == 7 /* CS_OPS_ENTITLEMENTS_BLOB */ || ops == 16 /* CS_OPS_DER_ENTITLEMENTS_BLOB */;
+	static int native = -1;
+	if (native < 0)
+		native = getenv("X86SIM_NATIVE_CSOPS") && !strcmp(getenv("X86SIM_NATIVE_CSOPS"), "1");
+	return !native && (ops == 7 /* CS_OPS_ENTITLEMENTS_BLOB */ || ops == 16 /* CS_OPS_DER_ENTITLEMENTS_BLOB */);
 }
 extern int csops_audittoken(pid_t pid, unsigned int ops, void* useraddr, size_t usersize, audit_token_t* token);
 static int shim_csops_audittoken(pid_t pid, unsigned int ops, void* useraddr, size_t usersize, audit_token_t* token)

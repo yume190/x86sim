@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>a64web: arm64 iOS-simulator programs in WebAssembly</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 1.5em; max-width: 70em; }
+  pre { background: #f4f4f4; padding: .6em; overflow: auto; max-height: 24em; margin: .3em 0 1em; }
+  #stderr { color: #a33; }
+  #output { display: flex; flex-wrap: wrap; gap: 1em; align-items: flex-start; }
+  #output > div { flex: 1; min-width: 20em; }
+  #drawing { max-width: 100%; height: auto; }
+  #framebuffer { width: 256px; height: 192px; image-rendering: pixelated; }
+  table { border-collapse: collapse; }
+  td { padding: .15em .8em .15em 0; }
+  td:first-child { color: #555; }
+  .ok { color: #070; font-weight: bold; } .bad { color: #b00; font-weight: bold; }
+</style>
+<h1>a64web</h1>
+<p>An arm64 iOS-simulator executable run through WebAssembly in this tab: Apple's own <code>dyld_sim</code> and dyld
+shared cache (from the runtime installed on this machine, served by <code>serve.py</code> on localhost only), the arm64
+code translated to wasm modules while it runs, libsystem_kernel/platform/pthread implemented in JavaScript. One
+16 GB memory64; the 3.7 GB shared cache is copied into it.</p>
+<p>
+  <label>Program <select id="program">
+    <option value="hello" data-args="a b">hello a b</option>
+    <option value="neonfp" data-args="">neonfp (4000 NEON / FP cases)</option>
+    <option value="threads" data-args="">threads (pthread, locks, libdispatch)</option>
+    <option value="mach" data-args="">mach (IPC, descriptors, notifications, dispatch source)</option>
+    <option value="cgdraw" data-args="/Device/data/tmp/cgdraw.png">cgdraw (CoreGraphics, CoreText, ImageIO)</option>
+    <option value="simfb" data-args="/Frameworks/SimFramebuffer.framework/SimFramebuffer /Device/data/tmp/simfb.ring /Device/data/tmp/simfb.bgra">simfb (SimFramebuffer display ring)</option>
+    <option value="spawn" data-args="">spawn (child IPC, waitpid, signals)</option>
+    <option value="portsreg" data-args="">portsreg (registered ports, exec, process events)</option>
+  </select></label>
+  <label><input type="checkbox" id="trace"> trace host calls</label>
+  <button id="run">Run</button> <span id="state"></span>
+</p>
+<div id="result"></div>
+<table id="stats"></table>
+<div id="output">
+  <div><h3>stdout</h3><pre id="stdout"></pre></div>
+  <img id="drawing" alt="PNG drawn by the guest program" hidden>
+  <canvas id="framebuffer" aria-label="Frame presented through the guest SimFramebuffer ring" hidden></canvas>
+</div>
+<h3>stderr</h3><pre id="stderr"></pre>
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const fmtMs = (v) => (v === undefined ? '-' : `${v.toFixed(0)} ms`);
+const fmtN = (v) => (v === undefined ? '-' : v.toLocaleString('en-US'));
+let worker = null;
+let imageUrl = null;
+
+async function expected(program) {
+  const [out, rc] = await Promise.all([`/expected/${program}.out`, `/expected/${program}.rc`].map(async (u) => {
+    const r = await fetch(u);
+    return r.ok ? r.text() : null;
+  }));
+  return { out, rc: rc === null ? null : Number(rc.trim()) };
+}
+
+function showStats(s) {
+  const rows = [
+    ['translator + 16 GB memory setup', fmtMs(s.setupMs)],
+    ['load executable, dyld_sim, stub dylibs', fmtMs(s.loadMs)],
+    ['dyld_sim start-up (incl. mapping the cache)', fmtMs(s.dyldMs)],
+    ['run (dyld_sim + main + exit)', fmtMs(s.runMs)],
+    ['total', fmtMs(s.totalMs)],
+    ['files read from the server', `${(s.fsReadBytes / 2 ** 20).toFixed(0)} MiB in ${fmtMs(s.fsReadMs)}, ${fmtN(s.fsRequests)} requests`],
+    ['translation', `${fmtMs(s.translateMs)}: ${fmtN(s.batches)} batches, ${fmtN(s.blocks)} blocks, ${fmtN(s.guestInsns)} guest instructions, ${(s.wasmBytes / 2 ** 20).toFixed(1)} MB of wasm`],
+    ['WebAssembly compile + instantiate', fmtMs(s.compileMs)],
+    ['dispatcher entries / host calls', `${fmtN(s.entries)} / ${fmtN(s.svcs)}`],
+    ['guest thread switches', fmtN(s.threadSwitches)],
+    ['unsupported blocks', fmtN(s.unsupportedBlocks)],
+    ['frames presented', fmtN(s.frames)],
+    ['peak guest processes / memory64 reservation', s.peakProcesses === undefined ? '-' : `${s.peakProcesses} / ${(s.peakMemory64Bytes / 2 ** 30).toFixed(0)} GiB`],
+    ['guest process mapped bytes', s.processes ? s.processes.map(p => `pid ${p.pid}: ${(p.mappedBytes / 2 ** 20).toFixed(1)} MiB`).join('; ') : '-'],
+  ];
+  $('stats').innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
+}
+
+$('run').onclick = () => {
+  if (worker) worker.terminate();
+  if (imageUrl) URL.revokeObjectURL(imageUrl);
+  imageUrl = null;
+  $('drawing').removeAttribute('src');
+  $('drawing').hidden = true;
+  $('framebuffer').hidden = true;
+  delete $('framebuffer').dataset.seq;
+  delete document.body.dataset.done;
+  const opt = $('program').selectedOptions[0];
+  const program = opt.value, args = opt.dataset.args ? opt.dataset.args.split(' ') : [];
+  for (const id of ['stdout', 'stderr', 'result', 'stats']) $(id).textContent = '';
+  $('state').textContent = 'running…';
+  $('run').disabled = true;
+  const want = expected(program);
+  let out = '';
+  let png = null;
+  let bgraDump = null, frame = null;
+  worker = new Worker('kernel.js', { type: 'module' });
+  worker.onerror = (e) => { $('state').textContent = `worker error: ${e.message}`; $('run').disabled = false; };
+  worker.onmessage = async ({ data: m }) => {
+    if (m.type === 'process-ready') return;
+    if (m.type === 'stdout') { out += m.text; $('stdout').textContent = out; return; }
+    if (m.type === 'stderr' || m.type === 'trace') { $('stderr').textContent += m.text; return; }
+    if (m.type === 'frame') {
+      frame = m;
+      const canvas = $('framebuffer');
+      canvas.width = m.width; canvas.height = m.height;
+      const rgba = new Uint8ClampedArray(m.width * m.height * 4);
+      for (let y = 0; y < m.height; y++) for (let x = 0; x < m.width; x++) {
+        const src = y * m.stride + x * 4, dst = (y * m.width + x) * 4;
+        rgba[dst] = m.bgra[src + 2]; rgba[dst + 1] = m.bgra[src + 1];
+        rgba[dst + 2] = m.bgra[src]; rgba[dst + 3] = m.bgra[src + 3];
+      }
+      canvas.getContext('2d').putImageData(new ImageData(rgba, m.width, m.height), 0, 0);
+      canvas.dataset.seq = m.seq; canvas.hidden = false;
+      return;
+    }
+    if (m.type === 'file') {
+      if (m.path.endsWith('.bgra')) { bgraDump = m; return; }
+      if (!m.path.endsWith('.png')) return;
+      png = m;
+      if (imageUrl) URL.revokeObjectURL(imageUrl);
+      imageUrl = URL.createObjectURL(new Blob([m.bytes], { type: 'image/png' }));
+      $('drawing').src = imageUrl;
+      $('drawing').hidden = false;
+      return;
+    }
+    worker.terminate(); // frees the 16 GB memory
+    worker = null;
+    showStats(m.stats);
+    if (m.type === 'error') {
+      $('run').disabled = false;
+      $('state').textContent = 'failed';
+      $('result').innerHTML = `<p class="bad">error</p><pre>${m.message.replace(/</g, '&lt;')}</pre>`;
+      return;
+    }
+    $('state').textContent = `exit status ${m.status}`;
+    const e = await want;
+    const sameOut = e.out === out, sameRc = e.rc === m.status;
+    const lines = out.split('\n').length - 1;
+    let sameImage = true, imageResult = '';
+    if (program === 'cgdraw' || program === 'simfb') {
+      const artifact = program === 'cgdraw' ? png : bgraDump;
+      const label = program === 'cgdraw' ? 'PNG' : 'BGRA';
+      let detail = artifact ? `${artifact.bytes.byteLength} bytes` : 'missing, 0 bytes';
+      sameImage = false;
+      try {
+        const reference = await fetch(`/bin/${program}.a64sim.${program === 'cgdraw' ? 'png' : 'bgra'}`);
+        if (!reference.ok) throw new Error(`HTTP ${reference.status}`);
+        const bytes = new Uint8Array(await reference.arrayBuffer());
+        sameImage = artifact !== null && artifact.path === args[program === 'cgdraw' ? 0 : 2]
+          && artifact.bytes.byteLength === bytes.byteLength && artifact.bytes.every((v, i) => v === bytes[i]);
+        if (program === 'simfb') sameImage &&= frame !== null && frame.width === 64 && frame.height === 48;
+        detail += `; reference ${bytes.byteLength} bytes`;
+      } catch (error) {
+        detail += `; reference unavailable: ${error.message}`;
+      }
+      imageResult = ` ${label} <span class="${sameImage ? 'ok' : 'bad'}">${sameImage ? 'identical' : 'DIFFERENT'}</span> (${detail}).`;
+    }
+    $('result').innerHTML = `<p>exit status <b>${m.status}</b>, ${lines} lines of stdout. Compared with arm64 hardware
+      (tools/a64sim/tests/expected/${program}): stdout <span class="${sameOut ? 'ok' : 'bad'}">${sameOut ? 'identical' : 'DIFFERENT'}</span>,
+      status <span class="${sameRc ? 'ok' : 'bad'}">${sameRc ? 'identical' : `DIFFERENT (expected ${e.rc})`}</span>.${imageResult}</p>`;
+    document.body.dataset.done = `${program}:${sameOut && sameRc && sameImage ? 'match' : 'mismatch'}`;
+    $('run').disabled = false;
+  };
+  worker.postMessage({ program, args, trace: $('trace').checked });
+};
+</script>
+</html>

@@ -1,0 +1,13 @@
+pipe timeouts poll=0 select=0 pselect=0
+vectors hello world
+cooperative poll/select ready
+SCM_RIGHTS fd pipe=R
+accept getsockname/getpeername TCP round trip
+positioned hello world offset=0
+mmap shared writes visible; private writes isolated
+getattrlist common attributes; setattrlist modes 0604/0640
+sigaction handler/mask/flags round trip; sigmask round trip
+I/O policy, no-voucher state, OSAtomic queue round trips
+MIG zero-fill, process metadata, persona absence, activity IDs
+shm_open two-process shared page round trip
+Mach memory entry sent to child; shared aliases, copy, vm_read round trips

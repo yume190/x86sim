@@ -1,0 +1,6 @@
+self: n=4 errno=0 platform=7 unchanged=0
+spawn: 0
+child: n=4 errno=0 platform=7 unchanged=0
+short: n=0 errno=12 platform=0 unchanged=1
+missing: n=0 errno=3 platform=0 unchanged=1
+child exit: 1

@@ -1,0 +1,5 @@
+spawn: 0 pid_ok=1
+message: kr=0 id=77 text=hello from the child
+waitpid: same=1 exited=1 status=5
+kill: spawn=0 kill=0 same=1 signaled=1 sig=15
+no more children: -1

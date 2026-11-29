@@ -1,0 +1,12 @@
+child POSIX blocked: r=-1 errno=35
+child OFD blocked: r=-1 errno=35
+child POSIX free: r=0 errno=0
+child OFD free: r=0 errno=0
+POSIX acquire/unlock: r=0 errno=0
+POSIX timeout acquire/unlock
+setsize: r=-1 errno=13
+setsize, read advice/vector, path pointers
+OFD query: type=3 start=8 length=16 owner=-1
+second fd OFD blocked: r=-1 errno=35
+OFD timeout conflict: r=-1 errno=60
+second fd OFD free: r=0 errno=0

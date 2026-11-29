@@ -1,0 +1,4 @@
+displays=1
+surface=64x48 stride=256
+present=ok callback=ok dump=ok
+fnv1a=db4b4ccc628c82a5

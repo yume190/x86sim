@@ -1,0 +1,16 @@
+[package]
+name = "a64run"
+version = "0.1.0"
+edition = "2021"
+description = "Runs a64wasm modules (arm64 Mach-O translated to WebAssembly) with WASI and the mtlgpu host interface"
+
+[dependencies]
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std", "cache", "parallel-compilation"] }
+wasmtime-wasi = "51"
+mtlgpu = { path = "../mtlgpu" }
+winit = "0.30"
+
+[profile.release]
+debug = false
+
+[workspace]
