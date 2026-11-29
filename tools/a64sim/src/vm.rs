@@ -37,9 +37,16 @@ pub const EXIT_PC: u64 = 0xffff_fff0;
 pub const BATCH_BLOCKS: u32 = 256;
 pub const CHECKED: i32 = 1;
 
-/// Boot experiments can vary compilation cost without changing the translator or guest semantics. Leave the
-/// engine defaults intact unless explicitly selected; Wasmtime includes these settings in its disk-cache key.
+/// Native unwind registration is quadratic in libunwind when thousands of small modules are unloaded. Disable it
+/// by default; A64SIM_NATIVE_UNWIND=1 restores it for system-unwinder debugging. Wasmtime's Wasm backtraces still
+/// use its required frame pointers. The other compiler defaults stay intact unless explicitly selected, and
+/// Wasmtime includes these settings in its disk-cache key.
 pub fn configure(cfg: &mut Config) -> Result<()> {
+    cfg.native_unwind_info(match std::env::var("A64SIM_NATIVE_UNWIND").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => bail!("A64SIM_NATIVE_UNWIND: expected 0 or 1"),
+    });
     if let Ok(value) = std::env::var("A64SIM_WASM_OPT_LEVEL") {
         cfg.cranelift_opt_level(match value.as_str() {
             "none" => OptLevel::None,
