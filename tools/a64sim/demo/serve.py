@@ -59,25 +59,31 @@ addEventListener('keydown', e => {
   else if (e.key === 'Escape') send('c');
   else if (e.key.length === 1) { send('k ' + e.key); e.preventDefault(); }
 });
+// Frames: the server answers as soon as the ring has a newer frame (long poll), so the next request goes out at once.
 async function poll() {
   try {
     const r = await fetch('/frame?seq=' + seq);
     if (r.status === 200) {
       const w = +r.headers.get('x-w'), h = +r.headers.get('x-h'), stride = +r.headers.get('x-stride');
       seq = +r.headers.get('x-seq');
-      const px = new Uint8Array(await r.arrayBuffer()), img = g.createImageData(w, h);
-      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-        const i = y * stride + x * 4, o = (y * w + x) * 4;
-        img.data[o] = px[i + 2]; img.data[o + 1] = px[i + 1]; img.data[o + 2] = px[i]; img.data[o + 3] = 255;
+      const src = new Uint32Array(await r.arrayBuffer()), img = g.createImageData(w, h);
+      const dst = new Uint32Array(img.data.buffer), row = stride >> 2;
+      for (let y = 0; y < h; y++) for (let x = 0, i = y * row, o = y * w; x < w; x++, i++, o++) {
+        const v = src[i];  // BGRA in memory -> RGBA, opaque
+        dst[o] = 0xff000000 | ((v & 0xff) << 16) | (v & 0xff00) | ((v >>> 16) & 0xff);
       }
       g.putImageData(img, 0, 0); frames++;
     }
+  } catch (e) { s.textContent = 'server gone'; await new Promise(z => setTimeout(z, 1000)); }
+  poll();
+}
+async function status() {
+  try {
     const st = await (await fetch('/status')).json();
     s.textContent = st.running ? `a64sim running (pid ${st.pid}) - frame ${seq}` : `a64sim exited (${st.code}): see tools/a64sim/target/demo/paint.err`;
   } catch (e) { s.textContent = 'server gone'; }
-  setTimeout(poll, 30);
 }
-poll();
+poll(); setInterval(status, 1000); status();
 </script>"""
 
 
@@ -99,13 +105,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/":
             return self.reply(200, PAGE.encode(), "text/html; charset=utf-8")
         if self.path.startswith("/frame"):
+            # long poll: a request for the frame the page already has waits (up to 1 s) for the next one
             have = int(self.path.split("seq=")[-1]) if "seq=" in self.path else -1
-            f = fbring.Ring(RING).latest() if os.path.exists(RING) else None
-            if not f:
+            if not os.path.exists(RING):
                 return self.reply(204)
-            w, h, stride, seq, px = (f[0], f[1], f[2], f[3], f[5]) if len(f) == 6 else (*f[:4], f[4])
-            if seq == have:
+            ring = fbring.Ring(RING)
+            f = ring.latest()
+            if f and f[3] == have:
+                ring.wait(have, timeout=1.0)
+                f = ring.latest()
+            if not f or f[3] == have:
                 return self.reply(204)
+            w, h, stride, seq, px = f[0], f[1], f[2], f[3], f[5]
             return self.reply(200, bytes(px[:stride * h]), "application/octet-stream",
                               (("x-w", w), ("x-h", h), ("x-stride", stride), ("x-seq", seq)))
         if self.path == "/status":

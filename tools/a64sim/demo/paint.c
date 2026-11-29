@@ -104,6 +104,67 @@ static void present(void) {
     IOSurfaceLock(surface, 0, NULL);
 }
 
+// Applies every complete line of `buf` (events, see the top), then redraws and presents once; returns the bytes used.
+static bool down;
+static CGPoint last;
+static size_t process(const char *buf, size_t len) {
+    bool dirty = false, chrome_dirty = false;
+    const char *start = buf, *nl;
+    char ev[1024];
+    while ((nl = memchr(start, '\n', buf + len - start))) {
+        size_t l = (size_t)(nl - start) < sizeof ev - 1 ? (size_t)(nl - start) : sizeof ev - 1;
+        memcpy(ev, start, l);
+        ev[l] = 0;
+        start = nl + 1;
+        events++;
+        double x = 0, y = 0;
+        if ((ev[0] == 'd' || ev[0] == 'm') && sscanf(ev + 1, "%lf %lf", &x, &y) == 2) {
+            CGPoint p = CGPointMake(x, H - y);
+            if (ev[0] == 'd' && y < TOP) {  // palette
+                for (int i = 0; i < COLORS; i++)
+                    if (x >= W - 6 * 34 - 14 + i * 34 - 4 && x < W - 6 * 34 - 14 + i * 34 + 30) color = i;
+                chrome_dirty = true;
+            } else if (ev[0] == 'd' && y > H - BOTTOM) {  // the bottom bar clears the drawing
+                clear_canvas();
+                strokes = 0;
+                chrome_dirty = dirty = true;
+            } else if (y >= TOP && y <= H - BOTTOM) {
+                if (ev[0] == 'd') { down = true; last = p; strokes++; chrome_dirty = true; }
+                if (down) {
+                    CGContextSaveGState(ctx);
+                    CGContextClipToRect(ctx, CGRectMake(0, BOTTOM, W, H - TOP - BOTTOM));
+                    CGContextSetRGBStrokeColor(ctx, palette[color][0], palette[color][1], palette[color][2], 1);
+                    CGContextSetLineWidth(ctx, 6);
+                    CGContextMoveToPoint(ctx, last.x, last.y);
+                    CGContextAddLineToPoint(ctx, p.x, p.y);
+                    CGContextStrokePath(ctx);
+                    CGContextRestoreGState(ctx);
+                    last = p;
+                    dirty = true;
+                }
+            }
+        } else if (ev[0] == 'u') {
+            down = false;
+        } else if (ev[0] == 'k' && ev[1] == ' ') {
+            strncat(text, ev + 2, sizeof text - strlen(text) - 1);
+            chrome_dirty = true;
+        } else if (ev[0] == 'b') {
+            size_t t = strlen(text);
+            while (t && (text[t - 1] & 0xc0) == 0x80) text[--t] = 0;  // a whole UTF-8 character
+            if (t) text[t - 1] = 0;
+            chrome_dirty = true;
+        } else if (ev[0] == 'c') {
+            clear_canvas();
+            text[0] = 0;
+            strokes = 0;
+            chrome_dirty = dirty = true;
+        }
+    }
+    if (chrome_dirty) chrome();
+    if (dirty || chrome_dirty) present();
+    return (size_t)(start - buf);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: paint <SimFramebuffer dylib> <ring path>\n");
@@ -157,71 +218,37 @@ int main(int argc, char **argv) {
     clear_canvas();
     chrome();
     present();
+
+    // Warm-up: every action once before the user's first input, so the first stroke / key / color change doesn't
+    // wait for its code to be translated and compiled (that took seconds), then back to a clean screen.
+    char warm[2048] = "";
+    for (int i = 0; i < COLORS; i++) {
+        char ev[160];
+        snprintf(ev, sizeof ev, "d %d 30\nd 60 %d\nm 200 %d\nm 400 %d\nu\n", W - 6 * 34 - 14 + i * 34 + 13,
+                 200 + i * 40, 230 + i * 40, 210 + i * 40);
+        strcat(warm, ev);
+    }
+    strcat(warm, "k Warm up ABCxyz 0123 !?\nb\nb\nd 240 790\nc\n");
+    process(warm, strlen(warm));
+    color = 4;
+    events = 0;
+    process("c\n", 2);
+    events = 0;
+    chrome();
+    present();
     fprintf(stderr, "paint: ready\n");
 
     char line[1024];
     size_t used = 0;
-    bool down = false;
-    CGPoint last = {0, 0};
     for (;;) {
         struct pollfd pfd = {0, POLLIN, 0};
         if (poll(&pfd, 1, -1) <= 0) continue;
         ssize_t n = read(0, line + used, sizeof line - 1 - used);
         if (n <= 0) break;
         used += n;
-        bool dirty = false, chrome_dirty = false;
-        char *start = line, *nl;
-        while ((nl = memchr(start, '\n', line + used - start))) {
-            *nl = 0;
-            events++;
-            double x = 0, y = 0;
-            if ((start[0] == 'd' || start[0] == 'm') && sscanf(start + 1, "%lf %lf", &x, &y) == 2) {
-                CGPoint p = CGPointMake(x, H - y);
-                if (start[0] == 'd' && y < TOP) {  // palette
-                    for (int i = 0; i < COLORS; i++)
-                        if (x >= W - 6 * 34 - 14 + i * 34 - 4 && x < W - 6 * 34 - 14 + i * 34 + 30) color = i;
-                    chrome_dirty = true;
-                } else if (start[0] == 'd' && y > H - BOTTOM) {  // "Clear" area
-                    clear_canvas();
-                    strokes = 0;
-                    chrome_dirty = dirty = true;
-                } else if (y >= TOP && y <= H - BOTTOM) {
-                    if (start[0] == 'd') { down = true; last = p; strokes++; chrome_dirty = true; }
-                    if (down) {
-                        CGContextSaveGState(ctx);
-                        CGContextClipToRect(ctx, CGRectMake(0, BOTTOM, W, H - TOP - BOTTOM));
-                        CGContextSetRGBStrokeColor(ctx, palette[color][0], palette[color][1], palette[color][2], 1);
-                        CGContextSetLineWidth(ctx, 6);
-                        CGContextMoveToPoint(ctx, last.x, last.y);
-                        CGContextAddLineToPoint(ctx, p.x, p.y);
-                        CGContextStrokePath(ctx);
-                        CGContextRestoreGState(ctx);
-                        last = p;
-                        dirty = true;
-                    }
-                }
-            } else if (start[0] == 'u') {
-                down = false;
-            } else if (start[0] == 'k' && start[1] == ' ') {
-                strncat(text, start + 2, sizeof text - strlen(text) - 1);
-                chrome_dirty = true;
-            } else if (start[0] == 'b') {
-                size_t l = strlen(text);
-                while (l && (text[l - 1] & 0xc0) == 0x80) text[--l] = 0;  // a whole UTF-8 character
-                if (l) text[l - 1] = 0;
-                chrome_dirty = true;
-            } else if (start[0] == 'c') {
-                clear_canvas();
-                text[0] = 0;
-                strokes = 0;
-                chrome_dirty = dirty = true;
-            }
-            start = nl + 1;
-        }
-        used = line + used - start;
-        memmove(line, start, used);
-        if (chrome_dirty) chrome();
-        if (dirty || chrome_dirty) present();
+        size_t done = process(line, used);
+        used -= done;
+        memmove(line, line + done, used);
     }
     return 0;
 }
