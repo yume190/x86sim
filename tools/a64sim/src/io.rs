@@ -14,6 +14,7 @@ use wasmtime::{Caller, Result};
 pub struct Io {
     actions: HashMap<i32, [u64; 2]>,
     masks: HashMap<usize, u32>,
+    suspended_masks: HashMap<usize, u32>,
     altstacks: HashMap<usize, [u64; 3]>,
     disk_policies: HashMap<(i32, usize), i32>,
     pub(crate) error_strings: HashMap<&'static str, u64>,
@@ -106,6 +107,30 @@ fn h_sigmask(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
         c.data_mut().sys.io.masks.insert(cur, mask & !((1 << (libc::SIGKILL - 1)) | (1 << (libc::SIGSTOP - 1))));
     }
     ret(c, 0);
+    Ok(())
+}
+
+fn h_sigsuspend(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
+    let cur = c.data().sys.th.cur;
+    let (woken, _) = thread::take_wake(c);
+    if let Some(previous) = c.data().sys.io.suspended_masks.get(&cur).copied() {
+        if woken {
+            c.data_mut().sys.io.suspended_masks.remove(&cur);
+            c.data_mut().sys.io.masks.insert(cur, previous);
+            fail(c, libc::EINTR);
+            return Ok(());
+        }
+    } else {
+        let set = x(c, 0);
+        if set == 0 { fail(c, libc::EFAULT); return Ok(()); }
+        let mask = c.data().mem.r32(set) & !((1 << (libc::SIGKILL - 1)) | (1 << (libc::SIGSTOP - 1)));
+        let previous = c.data().sys.io.masks.get(&cur).copied().unwrap_or(0);
+        c.data_mut().sys.io.suspended_masks.insert(cur, previous);
+        c.data_mut().sys.io.masks.insert(cur, mask);
+    }
+    // Signal delivery is not implemented yet. Stay asleep until one is delivered rather than returning success
+    // and spinning dispatch_main's _dispatch_sigsuspend loop. Process termination still interrupts schedule().
+    thread::block(c, Wait::Signal, None);
     Ok(())
 }
 
@@ -492,6 +517,7 @@ pub fn handler(b: &str) -> Option<crate::sys::Handler> {
     Some(match b {
         "sigaction" | "platform_sigaction" => h_sigaction,
         "sigprocmask" | "pthread_sigmask" => h_sigmask,
+        "sigsuspend" => h_sigsuspend,
         "sigaltstack" => h_sigaltstack,
         "sigpending" => h_sigpending,
         "shm_open" | "shm_unlink" => h_shm,

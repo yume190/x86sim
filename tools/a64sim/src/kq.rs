@@ -18,8 +18,8 @@ static TRACE_WORKLOOP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| s
 fn trace_workloop(h: &Host, action: &str, kq: i64, worker: usize, ev: &Kev) {
     if *TRACE_WORKLOOP && (h.trace || h.sys.echo) {
         let state = if ev.filter == EVFILT_WORKLOOP && ev.ext[1] != 0 { h.mem.r64(ev.ext[1]) } else { 0 };
-        eprintln!("a64sim: wlh {action} task={} kq={kq:#x} worker={worker} current={} filter={} ident={:#x} flags={:#x} fflags={:#x} state={state:#x} mask={:#x} expected={:#x} servicing={:x?}",
-            h.sys.task, h.sys.th.cur, ev.filter, ev.ident, ev.flags, ev.fflags, ev.ext[2], ev.ext[3], h.sys.kq.workloops);
+        eprintln!("a64sim: wlh {action} task={} kq={kq:#x} worker={worker} current={} filter={} ident={:#x} flags={:#x} fflags={:#x} state={state:#x} mask={:#x} expected={:#x} binding={:x?}",
+            h.sys.task, h.sys.th.cur, ev.filter, ev.ident, ev.flags, ev.fflags, ev.ext[2], ev.ext[3], h.sys.kq.workloops.iter().find(|w| w.id == kq));
     }
 }
 
@@ -255,17 +255,19 @@ fn arm_timer(n: &mut Knote) {
 
 /// applies one change; Err(errno). EVFILT_WORKLOOP changes carry a condition (XNU filt_wlupdate): the u64 at
 /// ext[1] masked with ext[2] must equal ext[3] masked, else ESTALE (silently nothing with NOTE_WL_IGNORE_ESTALE).
-fn apply(k: &mut Kqueues, m: crate::mem::Mem, th: &thread::Threads, kq: i64, ch: &Kev) -> std::result::Result<(), i32> {
+/// Ok(false) is an ignored stale update: ownership can end, but the knote must not wake or register a waiter.
+fn apply(k: &mut Kqueues, m: crate::mem::Mem, th: &thread::Threads, kq: i64, ch: &mut Kev) -> std::result::Result<bool, i32> {
     let pos = k.notes.iter().position(|n| same(n, kq, ch));
     if !pos.is_some_and(|i| k.notes[i].deferdelete) && ch.filter == EVFILT_WORKLOOP {
         let value = if ch.ext[1] != 0 { m.r64(ch.ext[1]) } else { 0 };
         let stale = ch.ext[1] != 0 && value & ch.ext[2] != ch.ext[3] & ch.ext[2];
+        if ch.ext[1] != 0 { ch.ext[3] = value; } // XNU EV_EXTIDX_WL_VALUE is copyout even when the comparison fails.
         let wl = k.workloop(kq);
         let mut owner = wl.owner;
         if !stale && ch.ext[1] != 0 && ch.fflags & NOTE_WL_DISCOVER_OWNER != 0 {
             let name = value as u32 & !3;
             if name != 0 {
-                if !th.list.iter().any(|t| t.port & !3 == name && !matches!(t.status, Status::Done)) {
+                if !th.list.iter().any(|t| t.port & !3 == name && t.port_alive()) {
                     return Err(105); // XNU EOWNERDEAD (also on a Linux host)
                 }
                 owner = name;
@@ -281,7 +283,7 @@ fn apply(k: &mut Kqueues, m: crate::mem::Mem, th: &thread::Threads, kq: i64, ch:
         wl.owner = owner;
         // END_OWNERSHIP still releases the caller's ownership when the state comparison is stale.
         if stale {
-            return if ch.fflags & NOTE_WL_IGNORE_ESTALE != 0 { Ok(()) } else { Err(libc::ESTALE) };
+            return if ch.fflags & NOTE_WL_IGNORE_ESTALE != 0 { Ok(false) } else { Err(libc::ESTALE) };
         }
     }
     if ch.flags & EV_DELETE != 0 {
@@ -293,7 +295,7 @@ fn apply(k: &mut Kqueues, m: crate::mem::Mem, th: &thread::Threads, kq: i64, ch:
             }
             Some(i) => {
                 k.notes.swap_remove(i);
-                Ok(())
+                Ok(true)
             }
             None => Err(libc::ENOENT),
         };
@@ -321,7 +323,7 @@ fn apply(k: &mut Kqueues, m: crate::mem::Mem, th: &thread::Threads, kq: i64, ch:
         // A dying knote cannot be touched or reattached. Enabling requests its synthetic final deletion event.
         if ch.flags & EV_ENABLE != 0 { n.enabled = true; n.active = true; }
         if ch.flags & EV_DISABLE != 0 { n.enabled = false; }
-        return Ok(());
+        return Ok(true);
     }
     if ch.flags & EV_ADD != 0 {
         n.ev.flags = ch.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC);
@@ -364,7 +366,8 @@ fn apply(k: &mut Kqueues, m: crate::mem::Mem, th: &thread::Threads, kq: i64, ch:
         // remember a NOTE_WL_SYNC_WAKE that came first
         EVFILT_WORKLOOP => {
             n.ev.fflags = ch.fflags | (n.ev.fflags & NOTE_WL_SYNC_WAKE);
-            if ch.fflags & NOTE_WL_THREAD_REQUEST != 0 && ch.flags & (EV_ADD | EV_ENABLE) != 0 {
+            if ch.fflags & NOTE_WL_THREAD_REQUEST != 0 {
+                n.ev.flags |= EV_CLEAR; // XNU filt_wlattach: a delivered request requires an explicit touch to fire again.
                 n.active = true;
                 n.inflight = false;
             }
@@ -373,7 +376,7 @@ fn apply(k: &mut Kqueues, m: crate::mem::Mem, th: &thread::Threads, kq: i64, ch:
         EVFILT_MACHPORT if ch.flags & EV_ADD != 0 => n.ev.fflags = ch.fflags,
         _ => {}
     }
-    Ok(())
+    Ok(true)
 }
 
 /// fires timers and polls fds; wakes threads waiting in kevent on a kqueue that has events; starts kevent workers
@@ -611,28 +614,18 @@ pub fn worker_return(h: &mut Host, argp: u64, np: u64) {
         nt.inflight = false;
     }
     for k in 0..n.max(0) as u64 {
-        let ev = Layout::Qos.read(m, list + 72 * k);
+        let mut ev = Layout::Qos.read(m, list + 72 * k);
         trace_workloop(h, "return", kq, cur, &ev);
         if h.trace {
             eprintln!("a64sim:    worker return kq {kq:#x} change {ev:x?}");
         }
-        if apply(&mut h.sys.kq, m, &h.sys.th, kq, &ev).is_ok() && ev.filter == EVFILT_WORKLOOP && ev.fflags & NOTE_WL_SYNC_WAKE != 0 {
-            wake_sync_waiters(h, kq);
+        if apply(&mut h.sys.kq, m, &h.sys.th, kq, &mut ev) == Ok(true) && ev.filter == EVFILT_WORKLOOP && ev.fflags & NOTE_WL_SYNC_WAKE != 0 {
+            thread::wake(h, Wait::WorkloopSync(kq, ev.ident), 1);
         }
     }
     if let Some(i) = binding { h.sys.kq.workloops[i].servicer = None; }
 }
 
-/// NOTE_WL_SYNC_WAKE: the threads in a NOTE_WL_SYNC_WAIT on this workloop go on (and check their knote again)
-fn wake_sync_waiters(h: &mut Host, kq: i64) {
-    for (i, t) in h.sys.th.list.iter_mut().enumerate() {
-        if t.status == Status::Blocked(Wait::Kqueue(kq), None) {
-            t.status = Status::Runnable;
-            t.wake();
-            if crate::kernel::WAITGRAPH.is_some() { crate::kernel::note_done(h.sys.task, i); }
-        }
-    }
-}
 
 /// kqueue()
 fn h_kqueue(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
@@ -695,20 +688,20 @@ fn h_kevent(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
     let (woken, timed_out) = thread::take_wake(c);
     // changes (on a retry after blocking, nchanges was set to 0)
     let mut out: Vec<Kev> = Vec::new();
-    let mut sync_wait = false;
+    let mut sync_wait = None;
     for k in 0..nch.max(0) as u64 {
-        let ch = layout.read(m, chl + layout.size() * k);
+        let mut ch = layout.read(m, chl + layout.size() * k);
         trace_workloop(c.data(), "change", kq, c.data().sys.th.cur, &ch);
         let h = c.data_mut();
-        let r = apply(&mut h.sys.kq, m, &h.sys.th, kq, &ch);
-        if ch.filter == EVFILT_WORKLOOP && r.is_ok() {
+        let r = apply(&mut h.sys.kq, m, &h.sys.th, kq, &mut ch);
+        if ch.filter == EVFILT_WORKLOOP && r == Ok(true) {
             if ch.fflags & NOTE_WL_SYNC_WAKE != 0 {
-                wake_sync_waiters(c.data_mut(), kq);
+                thread::wake(c.data_mut(), Wait::WorkloopSync(kq, ch.ident), 1);
             } else if ch.fflags & NOTE_WL_SYNC_WAIT != 0 && ch.flags & EV_DELETE == 0 {
                 // already woken (the wake came first): no wait
                 let woke = c.data().sys.kq.notes.iter()
                     .any(|n| n.kq == kq && n.ev.ident == ch.ident && n.ev.fflags & NOTE_WL_SYNC_WAKE != 0);
-                sync_wait = !woke;
+                sync_wait = (!woke).then_some(ch.ident);
             }
         }
         if r.is_err() || ch.flags & EV_RECEIPT != 0 {
@@ -723,10 +716,10 @@ fn h_kevent(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
             }
         }
     }
-    if sync_wait {
-        // NOTE_WL_SYNC_WAIT: until another thread's NOTE_WL_SYNC_WAKE (the call then returns 0 events)
+    if let Some(ident) = sync_wait {
+        // XNU waits on knote_filt_wev64(kn): only this knote's SYNC_WAKE can resume the caller.
         c.data().set_x(2, 0);
-        thread::block(c, Wait::Kqueue(kq), None);
+        thread::block(c, Wait::WorkloopSync(kq, ident), None);
         return Ok(());
     }
     if nch > 0 {

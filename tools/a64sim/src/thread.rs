@@ -38,7 +38,10 @@ pub enum Wait {
     Semaphore(u32),
     Join(usize),
     Sleep,
+    Signal,
     Kqueue(i64),
+    /// EVFILT_WORKLOOP waits on this knote, independently of ordinary events on the same kqueue.
+    WorkloopSync(i64, u64),
     /// mach_msg receive (woken by every send: the receive looks again)
     Mach,
 }
@@ -79,6 +82,11 @@ pub struct Thread {
 impl Thread {
     pub fn wake(&mut self) {
         self.woken = true;
+    }
+
+    /// A returned workqueue callback parks the kernel thread instead of destroying its Mach port.
+    pub(crate) fn port_alive(&self) -> bool {
+        self.status != Status::Done || self.worker && *WQ_REUSE
     }
 }
 
@@ -251,7 +259,8 @@ pub fn schedule(h: &mut Host, owner: usize) -> Result<()> {
             }
             // another process may send to us; a daemon whose threads all ended (dispatch_main) waits for events as its
             // workqueue threads would, parked in the kernel
-            None if crate::kernel::processes() > 1 || th.list.iter().all(|t| t.status == Status::Done) => {
+            None if crate::kernel::processes() > 1 || th.list.iter().all(|t| t.status == Status::Done)
+                || th.list.iter().any(|t| t.status == Status::Blocked(Wait::Signal, None)) => {
                 if h.sys.bell.wait(None) {
                     wake(h, Wait::Mach, usize::MAX);
                 }
@@ -401,6 +410,7 @@ fn describe_wait(h: &Host, w: Wait) -> String {
             None => format!("join target_thread={i}"),
         },
         Wait::Sleep => String::from("sleep"),
+        Wait::Signal => String::from("signal suspension"),
         Wait::Kqueue(id) => {
             let mut text = format!("kqueue/workloop id={id:#x} ({id}) workers_at_block=[");
             for (i, t) in h.sys.th.list.iter().enumerate() {
@@ -414,6 +424,7 @@ fn describe_wait(h: &Host, w: Wait) -> String {
             text.push(']');
             text
         }
+        Wait::WorkloopSync(id, ident) => format!("workloop sync id={id:#x} knote={ident:#x}"),
         Wait::Mach => String::from("Mach receive or event notification"),
     };
     let t = &h.sys.th.list[h.sys.th.cur];

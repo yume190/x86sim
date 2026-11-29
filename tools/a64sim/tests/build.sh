@@ -27,6 +27,10 @@
 #   tls     pthread keys: per-thread values, destructors and their rounds, worker reuse, QoS encode/decode (macho.rs)
 #   ooldata OOL memory and large xpc_data between processes (memory entries, VM_PROT_IS_MASK, 8 MiB copy limit)
 #   cputime per-thread CPU clocks (thread_selfusage, thread_selfcounts) against wall time, sleeping and busy threads
+#   workhandoff 16 workloops: dispatch_async workers, async_and_wait across workloops, dispatch_sync handoffs (kq.rs)
+#   wlstale workloop knote changes against a stale dq_state: ESTALE, IGNORE_ESTALE, the state copied out (kq.rs)
+#   signalwait sigsuspend parks only its thread (dispatch_main's loop): siblings run, the child is killed (io.rs)
+#   wlwaiters two sync waiters on one workloop, different knotes: a wake releases only its own waiter (kq.rs)
 # Linux: SDK_IOS from build/linux-env.sh (sdks/iPhoneSimulator.sdk); macOS: xcrun's SDK. No pointer authentication
 # (the translator has no PAC instructions). usage: build.sh <out dir>
 set -eu
@@ -69,6 +73,10 @@ rm -f "$OUT/neonfp_cases.o"
 "$CC" $CFLAGS -O1 -fblocks "$HERE/tls.c" -o "$OUT/tls"
 "$CC" $CFLAGS -O1 "$HERE/ooldata.c" -o "$OUT/ooldata"
 "$CC" $CFLAGS -O1 "$HERE/cputime.c" -o "$OUT/cputime"
-for t in hello neonfp threads mach spawn portsreg io launchops cgdraw simfb vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime; do
+"$CC" $CFLAGS -O1 -fblocks "$HERE/workhandoff.c" -framework CoreFoundation -o "$OUT/workhandoff"
+"$CC" $CFLAGS -O1 "$HERE/wlstale.c" -o "$OUT/wlstale"
+"$CC" $CFLAGS -O1 "$HERE/signalwait.c" -o "$OUT/signalwait"
+"$CC" $CFLAGS -O1 -fblocks "$HERE/wlwaiters.c" -o "$OUT/wlwaiters"
+for t in hello neonfp threads mach spawn portsreg io launchops cgdraw simfb vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters; do
     codesign -s - -f "$OUT/$t" 2>/dev/null || true  # ad-hoc signature: only needed to run it natively on a Mac
 done

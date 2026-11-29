@@ -854,8 +854,35 @@ fn h_proc_pidinfo(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     Ok(())
 }
 
-/// kern_proc.c csops: status is a native-endian word; identity/team are big-endian blob headers plus a NUL string.
+static CSOPS_TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+    std::env::var("A64SIM_CSOPS_TRACE").is_ok_and(|value| value != "0"));
+
 fn h_csops(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
+    let op = x(c, 1) as u32;
+    if !*CSOPS_TRACE || !matches!(op, 7 | 16) { return h_csops_query(c, i); }
+    let (task, requested_pid, size) = (c.data().sys.task, x(c, 0) as u32, x(c, 3));
+    let pid = if requested_pid == 0 { task } else { requested_pid };
+    let audit = if c.data().sys.thunks[i as usize].name.contains("audittoken") && x(c, 4) != 0 {
+        Some((c.data().mem.r32(x(c, 4) + 20), c.data().mem.r32(x(c, 4) + 28)))
+    } else { None };
+    let (caller, process) = crate::kernel::procs(|ps| (
+        ps.get(&task).map(|p| p.path.clone()).unwrap_or_default(),
+        ps.get(&pid).filter(|p| p.status.is_none()).cloned()));
+    let result = h_csops_query(c, i);
+    let rc = x(c, 0) as i64;
+    let errno = if rc == -1 { c.data().mem.r32(c.data().sys.errno) } else { 0 };
+    let signature = process.as_ref().and_then(|p| p.signature.get());
+    let path = process.as_ref().map_or("<missing>", |p| p.path.as_str());
+    let xml_len = signature.and_then(|s| s.xml_entitlements.as_ref()).map(|b| b.len());
+    let der_len = signature.and_then(|s| s.der_entitlements.as_ref()).map(|b| b.len());
+    let token_mismatch = audit.is_some_and(|(audit_pid, version)| audit_pid != pid || version != 1);
+    eprintln!("a64sim: csops task={task} name={} requested_pid={requested_pid} pid={pid} op={op} size={size} audit={audit:?} token_mismatch={token_mismatch} path={path:?} signature_cached={} xml_len={xml_len:?} der_len={der_len:?} rc={rc} errno={errno}",
+        caller.rsplit('/').next().unwrap_or(&caller), signature.is_some());
+    result
+}
+
+/// kern_proc.c csops: status is a native-endian word; identity/team are big-endian blob headers plus a NUL string.
+fn h_csops_query(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
     let (pid, op, out, size) = (x(c, 0) as u32, x(c, 1) as u32, x(c, 2), x(c, 3));
     let pid = if pid == 0 { c.data().sys.task } else { pid };
     let Some(process) = crate::kernel::procs(|ps| ps.get(&pid).filter(|p| p.status.is_none()).cloned()) else {

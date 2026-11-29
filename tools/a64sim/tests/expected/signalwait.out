@@ -1,0 +1,2 @@
+sigsuspend: sibling pthread ran, main stayed suspended
+sigsuspend: killed child with SIGKILL
