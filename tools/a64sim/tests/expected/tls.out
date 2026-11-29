@@ -1,6 +1,6 @@
-TLS keys=128 threads=2 isolated=1 join=33
+TLS keys=320 threads=2 isolated=1 join=33
 destructors reset=8 deleted=0
 static TLS round trip
 QoS cases=42 digest=b5f55a72883ce6f3
-workqueue calls=512 isolated=1 reused=1
+workqueue calls=512 timers=16 isolated=1 reused=1
 invalid TLS setter=EINVAL

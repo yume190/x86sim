@@ -25,6 +25,8 @@
 #   dispatchsync nested dispatch_sync across serial queues on workqueue workers: queue ownership by thread identity
 #   fileatomic faccessat modes and Foundation's atomic file writes (create, then replace)
 #   tls     pthread keys: per-thread values, destructors and their rounds, worker reuse, QoS encode/decode (macho.rs)
+#   ooldata OOL memory and large xpc_data between processes (memory entries, VM_PROT_IS_MASK, 8 MiB copy limit)
+#   cputime per-thread CPU clocks (thread_selfusage, thread_selfcounts) against wall time, sleeping and busy threads
 # Linux: SDK_IOS from build/linux-env.sh (sdks/iPhoneSimulator.sdk); macOS: xcrun's SDK. No pointer authentication
 # (the translator has no PAC instructions). usage: build.sh <out dir>
 set -eu
@@ -65,6 +67,8 @@ rm -f "$OUT/neonfp_cases.o"
 "$CC" $CFLAGS -O1 -fblocks "$HERE/dispatchsync.c" -o "$OUT/dispatchsync"
 "$CC" $CFLAGS -O1 "$HERE/fileatomic.c" -framework Foundation -o "$OUT/fileatomic"
 "$CC" $CFLAGS -O1 -fblocks "$HERE/tls.c" -o "$OUT/tls"
-for t in hello neonfp threads mach spawn portsreg io launchops cgdraw simfb vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls; do
+"$CC" $CFLAGS -O1 "$HERE/ooldata.c" -o "$OUT/ooldata"
+"$CC" $CFLAGS -O1 "$HERE/cputime.c" -o "$OUT/cputime"
+for t in hello neonfp threads mach spawn portsreg io launchops cgdraw simfb vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime; do
     codesign -s - -f "$OUT/$t" 2>/dev/null || true  # ad-hoc signature: only needed to run it natively on a Mac
 done

@@ -13,6 +13,16 @@ use crate::vm::Host;
 use std::time::{Duration, Instant};
 use wasmtime::{Caller, Result};
 
+static TRACE_WORKLOOP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("A64SIM_WORKLOOP_TRACE").is_some());
+
+fn trace_workloop(h: &Host, action: &str, kq: i64, worker: usize, ev: &Kev) {
+    if *TRACE_WORKLOOP && (h.trace || h.sys.echo) {
+        let state = if ev.filter == EVFILT_WORKLOOP && ev.ext[1] != 0 { h.mem.r64(ev.ext[1]) } else { 0 };
+        eprintln!("a64sim: wlh {action} task={} kq={kq:#x} worker={worker} current={} filter={} ident={:#x} flags={:#x} fflags={:#x} state={state:#x} mask={:#x} expected={:#x} servicing={:x?}",
+            h.sys.task, h.sys.th.cur, ev.filter, ev.ident, ev.flags, ev.fflags, ev.ext[2], ev.ext[3], h.sys.kq.workloops);
+    }
+}
+
 const EVFILT_READ: i16 = -1;
 const EVFILT_WRITE: i16 = -2;
 const EVFILT_PROC: i16 = -5;
@@ -23,6 +33,8 @@ const EVFILT_WORKLOOP: i16 = -17;
 const NOTE_WL_THREAD_REQUEST: u32 = 0x1;
 const NOTE_WL_SYNC_WAIT: u32 = 0x4;
 const NOTE_WL_SYNC_WAKE: u32 = 0x8;
+const NOTE_WL_DISCOVER_OWNER: u32 = 0x80;
+const NOTE_WL_END_OWNERSHIP: u32 = 0x20;
 const NOTE_WL_IGNORE_ESTALE: u32 = 0x100;
 
 const EV_ADD: u16 = 0x1;
@@ -167,21 +179,40 @@ struct Knote {
     deferdelete: bool,
 }
 
+#[derive(Debug)]
+struct Workloop {
+    id: i64,
+    /// Mach thread name from the user lock word, without its two lock bits; zero means unowned.
+    owner: u32,
+    servicer: Option<usize>,
+}
+
 #[derive(Default)]
 pub struct Kqueues {
     notes: Vec<Knote>,
     /// fds of kqueue() (a host /dev/null fd keeps the number)
     fds: Vec<i64>,
-    /// Workloops explicitly created by libpthread, before kevent_id installs their knotes.
-    workloops: Vec<i64>,
+    /// Explicit or implicit workloops, each with XNU's exclusive owner and bound servicer.
+    workloops: Vec<Workloop>,
     pub kevent_cb: u64,
     pub workloop_cb: u64,
     pub deliveries: u64,
-    /// workloops with a worker running (one servicer per workloop, as XNU binds the thread request)
-    servicing: Vec<i64>,
     /// message buffers of kevent workers: free ones, and the one each running worker has (by thread)
     msg_bufs: Vec<u64>,
     worker_buf: Vec<(usize, u64)>,
+}
+
+impl Kqueues {
+    fn workloop(&mut self, id: i64) -> &mut Workloop {
+        let i = match self.workloops.iter().position(|w| w.id == id) {
+            Some(i) => i,
+            None => {
+                self.workloops.push(Workloop { id, owner: 0, servicer: None });
+                self.workloops.len() - 1
+            }
+        };
+        &mut self.workloops[i]
+    }
 }
 
 fn same(n: &Knote, kq: i64, k: &Kev) -> bool {
@@ -224,11 +255,34 @@ fn arm_timer(n: &mut Knote) {
 
 /// applies one change; Err(errno). EVFILT_WORKLOOP changes carry a condition (XNU filt_wlupdate): the u64 at
 /// ext[1] masked with ext[2] must equal ext[3] masked, else ESTALE (silently nothing with NOTE_WL_IGNORE_ESTALE).
-fn apply(k: &mut Kqueues, m: crate::mem::Mem, kq: i64, ch: &Kev) -> std::result::Result<(), i32> {
+fn apply(k: &mut Kqueues, m: crate::mem::Mem, th: &thread::Threads, kq: i64, ch: &Kev) -> std::result::Result<(), i32> {
     let pos = k.notes.iter().position(|n| same(n, kq, ch));
-    if !pos.is_some_and(|i| k.notes[i].deferdelete) && ch.filter == EVFILT_WORKLOOP && ch.ext[1] != 0
-        && (m.r64(ch.ext[1]) & ch.ext[2]) != (ch.ext[3] & ch.ext[2]) {
-        return if ch.fflags & NOTE_WL_IGNORE_ESTALE != 0 { Ok(()) } else { Err(libc::ESTALE) };
+    if !pos.is_some_and(|i| k.notes[i].deferdelete) && ch.filter == EVFILT_WORKLOOP {
+        let value = if ch.ext[1] != 0 { m.r64(ch.ext[1]) } else { 0 };
+        let stale = ch.ext[1] != 0 && value & ch.ext[2] != ch.ext[3] & ch.ext[2];
+        let wl = k.workloop(kq);
+        let mut owner = wl.owner;
+        if !stale && ch.ext[1] != 0 && ch.fflags & NOTE_WL_DISCOVER_OWNER != 0 {
+            let name = value as u32 & !3;
+            if name != 0 {
+                if !th.list.iter().any(|t| t.port & !3 == name && !matches!(t.status, Status::Done)) {
+                    return Err(105); // XNU EOWNERDEAD (also on a Linux host)
+                }
+                owner = name;
+            }
+        }
+        if ch.fflags & NOTE_WL_END_OWNERSHIP != 0 && owner == th.list[th.cur].port & !3 {
+            owner = 0;
+        }
+        // XNU never installs its bound servicer as a separate owner of the same workloop.
+        if wl.servicer.is_some_and(|t| owner == th.list[t].port & !3) {
+            owner = 0;
+        }
+        wl.owner = owner;
+        // END_OWNERSHIP still releases the caller's ownership when the state comparison is stale.
+        if stale {
+            return if ch.fflags & NOTE_WL_IGNORE_ESTALE != 0 { Ok(()) } else { Err(libc::ESTALE) };
+        }
     }
     if ch.flags & EV_DELETE != 0 {
         return match pos {
@@ -393,10 +447,10 @@ pub fn pump(h: &mut Host) {
     // a workloop with an active knote needs a servicer: libdispatch's thread request, or (as XNU's kqworkloop does
     // on its own) any other event of it, e.g. a MACHPORT source
     for wl in wls {
-        if h.sys.kq.workloop_cb != 0 && !h.sys.kq.servicing.contains(&wl) {
+        let request = h.sys.kq.workloop(wl);
+        if request.owner == 0 && request.servicer.is_none() && h.sys.kq.workloop_cb != 0 {
             let evs = collect(&mut h.sys.kq, wl, WORKER_EVENTS, true, |_| true);
-            h.sys.kq.servicing.push(wl);
-            start_worker(h, wl, evs, false);
+            if !evs.is_empty() { start_worker(h, wl, evs, false); }
         }
     }
 }
@@ -503,6 +557,7 @@ fn start_worker(h: &mut Host, kq: i64, evs: Vec<(usize, Kev)>, manager: bool) {
     let cb = if kq == WORKQ_KQ { h.sys.kq.kevent_cb } else { h.sys.kq.workloop_cb };
     let mut evs: Vec<Kev> = evs.into_iter().map(|(_, e)| e).collect();
     let id = thread::spawn(h, cb, 0, 0, true);
+    if kq != WORKQ_KQ { h.sys.kq.workloop(kq).servicer = Some(id); }
     if evs.iter().any(|e| e.filter == EVFILT_MACHPORT && e.flags & EV_DELETE == 0) {
         let m = h.mem;
         let buf = match h.sys.kq.msg_bufs.pop() {
@@ -532,6 +587,7 @@ fn start_worker(h: &mut Host, kq: i64, evs: Vec<(usize, Kev)>, manager: bool) {
     }
     h.sys.th.list[id].kevent_return = Some((argp, np));
     h.sys.kq.deliveries += 1;
+    for ev in &evs { trace_workloop(h, "deliver", kq, id, ev); }
     if h.trace {
         let what = if kq != WORKQ_KQ { format!(" (workloop {kq:#x})") } else if manager { " (event manager)".into() } else { String::new() };
         eprintln!("a64sim: kevent worker {id}{what}: {} events {:x?}", evs.len(), evs.iter().map(|e| (e.filter, e.ident)).collect::<Vec<_>>());
@@ -542,10 +598,11 @@ fn start_worker(h: &mut Host, kq: i64, evs: Vec<(usize, Kev)>, manager: bool) {
 /// (WQOPS_THREAD_KEVENT_RETURN, WQOPS_THREAD_WORKLOOP_RETURN); its events can be delivered again
 pub fn worker_return(h: &mut Host, argp: u64, np: u64) {
     let m = h.mem;
-    let kq = m.r64(argp - 8) as i64;
-    let (list, n) = (m.r64(argp), m.r32(np) as i32);
-    h.sys.kq.servicing.retain(|&q| q != kq);
     let cur = h.sys.th.cur;
+    // libdispatch may rewrite *workloop_id on return; unbind the workloop the kernel actually assigned this thread.
+    let binding = h.sys.kq.workloops.iter().position(|w| w.servicer == Some(cur));
+    let kq = binding.map(|i| h.sys.kq.workloops[i].id).unwrap_or_else(|| m.r64(argp - 8) as i64);
+    let (list, n) = (m.r64(argp), m.r32(np) as i32);
     if let Some(i) = h.sys.kq.worker_buf.iter().position(|(t, _)| *t == cur) {
         let (_, b) = h.sys.kq.worker_buf.swap_remove(i);
         h.sys.kq.msg_bufs.push(b);
@@ -555,13 +612,15 @@ pub fn worker_return(h: &mut Host, argp: u64, np: u64) {
     }
     for k in 0..n.max(0) as u64 {
         let ev = Layout::Qos.read(m, list + 72 * k);
+        trace_workloop(h, "return", kq, cur, &ev);
         if h.trace {
             eprintln!("a64sim:    worker return kq {kq:#x} change {ev:x?}");
         }
-        if apply(&mut h.sys.kq, m, kq, &ev).is_ok() && ev.filter == EVFILT_WORKLOOP && ev.fflags & NOTE_WL_SYNC_WAKE != 0 {
+        if apply(&mut h.sys.kq, m, &h.sys.th, kq, &ev).is_ok() && ev.filter == EVFILT_WORKLOOP && ev.fflags & NOTE_WL_SYNC_WAKE != 0 {
             wake_sync_waiters(h, kq);
         }
     }
+    if let Some(i) = binding { h.sys.kq.workloops[i].servicer = None; }
 }
 
 /// NOTE_WL_SYNC_WAKE: the threads in a NOTE_WL_SYNC_WAIT on this workloop go on (and check their knote again)
@@ -593,10 +652,10 @@ fn h_workloop_create(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let kq = &mut c.data_mut().sys.kq;
     let result = if id == 0 {
         libc::EINVAL
-    } else if kq.workloops.contains(&id) {
+    } else if kq.workloops.iter().any(|w| w.id == id) {
         libc::EEXIST
     } else {
-        kq.workloops.push(id);
+        kq.workloop(id);
         0
     };
     ret(c, result as u64);
@@ -639,7 +698,9 @@ fn h_kevent(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
     let mut sync_wait = false;
     for k in 0..nch.max(0) as u64 {
         let ch = layout.read(m, chl + layout.size() * k);
-        let r = apply(&mut c.data_mut().sys.kq, m, kq, &ch);
+        trace_workloop(c.data(), "change", kq, c.data().sys.th.cur, &ch);
+        let h = c.data_mut();
+        let r = apply(&mut h.sys.kq, m, &h.sys.th, kq, &ch);
         if ch.filter == EVFILT_WORKLOOP && r.is_ok() {
             if ch.fflags & NOTE_WL_SYNC_WAKE != 0 {
                 wake_sync_waiters(c.data_mut(), kq);

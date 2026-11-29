@@ -26,6 +26,8 @@
 #   dispatchsync nested serial-queue dispatch_sync on reused workers (libdispatch's owner = the thread's port name)
 #   fileatomic faccessat and Foundation's atomic create / replace of a file (LaunchServices saves its store so)
 #   tls     pthread keys and destructors across threads and reused workers; QoS encoding
+#   ooldata OOL memory and large xpc_data between processes (LaunchServices hands its store to SpringBoard so)
+#   cputime per-thread CPU time: monotonic, counts only the thread's own running time
 # Expected output: tests/expected/*, recorded by running the same binaries natively on an arm64 Mac; there this
 # script re-runs them natively too and checks the recording (with the device variables Foundation needs natively).
 # usage: run.sh <iOS simulator RuntimeRoot> [out dir (default target/tests)]
@@ -49,7 +51,7 @@ native=0
 mkdir -p "$OUT/device"
 # simfb loads x86Sim's arm64 SimFramebuffer.framework (bash build/mac-build-arm64-shims.sh simfb); skipped without it
 FW=$(cd "$HERE/../../.." && pwd)/host/simfb/arm64/SimFramebuffer.framework/SimFramebuffer
-tests="hello neonfp threads mach spawn portsreg io launchops cgdraw vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls"
+tests="hello neonfp threads mach spawn portsreg io launchops cgdraw vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime"
 [ -f "$FW" ] && tests="$tests simfb" || echo "skip simfb (no $FW)"
 for t in $tests; do
     args=""; [ "$t" = hello ] && args="a b"

@@ -1,0 +1,16 @@
+OOL bytes=1024 copy=0 deallocate=0 checksum=1 tagged_copy=1
+OOL bytes=1024 copy=0 deallocate=1 checksum=1 tagged_copy=1
+OOL bytes=1024 copy=1 deallocate=0 checksum=1 tagged_copy=1
+OOL bytes=1024 copy=1 deallocate=1 checksum=1 tagged_copy=1
+OOL bytes=65536 copy=0 deallocate=0 checksum=1 tagged_copy=1
+OOL bytes=65536 copy=0 deallocate=1 checksum=1 tagged_copy=1
+OOL bytes=65536 copy=1 deallocate=0 checksum=1 tagged_copy=1
+OOL bytes=65536 copy=1 deallocate=1 checksum=1 tagged_copy=1
+OOL bytes=8601600 copy=0 deallocate=0 rejected=400
+OOL bytes=8601600 copy=0 deallocate=1 checksum=1 tagged_copy=1
+OOL bytes=8601600 copy=1 deallocate=0 checksum=1 tagged_copy=1
+OOL bytes=8601600 copy=1 deallocate=1 checksum=1 tagged_copy=1
+XPC bytes=1024 checksum=1 tagged_copy=1
+XPC bytes=65536 checksum=1 tagged_copy=1
+XPC bytes=8601600 checksum=1 tagged_copy=1
+child exit=1 errors=0

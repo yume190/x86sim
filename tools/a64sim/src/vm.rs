@@ -234,9 +234,7 @@ impl Profile {
 }
 
 fn thread_cpu_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts); }
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    crate::thread::host_cpu_ns()
 }
 
 impl Drop for Host {
@@ -395,7 +393,9 @@ fn run_loop(cx: &mut impl AsContextMut<Data = Host>, owner: usize, stop_pc: u64)
                 let timed = h.profile.is_some();
                 if timed { h.profile(true); }
                 let started = timed.then(Instant::now);
+                h.sys.th.pause_cpu();
                 let result = schedule(h, owner);
+                h.sys.th.resume_cpu();
                 if let Some(started) = started { h.stats.schedule_ns += started.elapsed().as_nanos() as u64; }
                 result?;
                 continue;

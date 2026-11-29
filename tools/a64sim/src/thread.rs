@@ -72,6 +72,8 @@ pub struct Thread {
     worker: bool,
     /// a kevent worker: where its event list pointer and count are (the changes it returns, kq.rs)
     pub kevent_return: Option<(u64, u64)>,
+    /// Host CPU consumed while this guest pthread was running; parked workqueue workers retain it.
+    pub cpu_ns: u64,
 }
 
 impl Thread {
@@ -98,6 +100,7 @@ pub struct Threads {
     workqueue_kill: bool,
     free_stacks: Vec<(u64, u64)>, // (pthread_t page, stack base) of ended threads
     pub switches: u64,
+    cpu_started: Option<u64>,
 }
 
 impl Threads {
@@ -107,9 +110,11 @@ impl Threads {
             state: vec![0; STATE_SIZE], status: Status::Runnable, self_, tsd, errno, port: crate::sys::THREAD_PORT as u32,
             stack_top, stack_size, loops: 0, woken: false, timed_out: false, cond: None, retval: 0, worker: false,
             kevent_return: None,
+            cpu_ns: 0,
             name: [0; 64],
             sched_policy: libc::SCHED_OTHER, sched_priority: 31,
         });
+        self.resume_cpu();
     }
     /// x0 and x1 of a thread that has not run yet
     pub fn set_args(&mut self, t: usize, a0: u64, a1: u64) {
@@ -120,6 +125,29 @@ impl Threads {
     pub fn set_workq_cb(&mut self, f: u64) {
         self.wq_func = f;
     }
+
+    pub(crate) fn current_cpu_ns(&self) -> u64 {
+        self.list[self.cur].cpu_ns + self.cpu_started.map_or(0, |start| host_cpu_ns().saturating_sub(start))
+    }
+
+    pub(crate) fn pause_cpu(&mut self) {
+        if let Some(start) = self.cpu_started.take() {
+            self.list[self.cur].cpu_ns += host_cpu_ns().saturating_sub(start);
+        }
+    }
+
+    pub(crate) fn resume_cpu(&mut self) {
+        if self.cpu_started.is_none() && self.list[self.cur].status == Status::Runnable {
+            self.cpu_started = Some(host_cpu_ns());
+        }
+    }
+}
+
+/// Native thread CPU excludes time asleep in the process doorbell, unlike a wall or uptime clock.
+pub(crate) fn host_cpu_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) }, 0);
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 fn thread_id(t: usize) -> u64 {
@@ -143,11 +171,14 @@ pub fn describe_fault(h: &Host) {
 pub fn switch_to(h: &mut Host, to: usize) {
     let from = h.sys.th.cur;
     if from != to {
+        let active = h.sys.th.cpu_started.is_some();
+        h.sys.th.pause_cpu();
         let live = h.mem.bytes(STATE, STATE_SIZE).to_vec();
         h.sys.th.list[from].state = live;
         h.mem.bytes(STATE, STATE_SIZE).copy_from_slice(&h.sys.th.list[to].state);
         h.sys.th.cur = to;
         h.sys.th.switches += 1;
+        if active { h.sys.th.resume_cpu(); }
         // a context switch clears the exclusive monitor (a stxr after it fails and the guest retries)
         h.mem.w64(STATE + K_MONITOR, u64::MAX);
     }
@@ -282,6 +313,7 @@ fn cleanup_tsd(cx: &mut impl wasmtime::AsContextMut<Data = Host>) -> Result<()> 
 }
 
 fn end_thread(h: &mut Host, t: usize, rv: u64) {
+    if h.sys.th.cur == t { h.sys.th.pause_cpu(); }
     let th = &mut h.sys.th;
     th.list[t].status = Status::Done;
     th.list[t].retval = rv;
@@ -474,6 +506,7 @@ pub(crate) fn spawn(h: &mut Host, pc: u64, arg: u64, arg1: u64, worker: bool) ->
         h.sys.th.list.push(Thread {
             state: st, status: Status::Runnable, self_, tsd, errno, port, stack_top, stack_size: STACK_SIZE, loops: 0,
             woken: false, timed_out: false, cond: None, retval: 0, worker, kevent_return: None,
+            cpu_ns: 0,
             name: [0; 64], sched_policy: libc::SCHED_OTHER, sched_priority: 31,
         });
     }

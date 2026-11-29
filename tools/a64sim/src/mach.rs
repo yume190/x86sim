@@ -53,6 +53,7 @@ const MACH_RCV_LARGE_IDENTITY: u64 = 0x8;
 const MACH_RCV_TIMEOUT: u64 = 0x100;
 const MACH64_MSG_VECTOR: u64 = 0x1_0000_0000;
 
+const MACH_MSG_VM_KERNEL: u32 = 0x400;
 const MACH_SEND_MSG_TOO_SMALL: u32 = 0x1000_0008;
 const MACH_SEND_INVALID_DEST: u32 = 0x1000_0003;
 const MACH_SEND_INVALID_REPLY: u32 = 0x1000_0009;
@@ -854,6 +855,7 @@ fn send(mach: &mut Mach, mem: Mem, bytes: Vec<u8>) -> u32 {
         let n = rd32(&bytes, 24) as usize;
         let mut off = 28;
         let mut bad = 0;
+        let mut physical_bytes = 0;
         for _ in 0..n {
             if off + 12 > bytes.len() {
                 bad = MACH_SEND_MSG_TOO_SMALL;
@@ -870,6 +872,11 @@ fn send(mach: &mut Mach, mem: Mem, bytes: Vec<u8>) -> u32 {
                 }
                 1 | 3 => {
                     let (a, size) = (u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()), rd32(&bytes, off + 12));
+                    // ipc_kmsg_copyin_body reserves one 8 MiB IPC copy map; arm64's small kalloc limit is 32 KiB.
+                    if size > 32 * 1024 && bytes[off + 9] == 0 && bytes[off + 8] == 0 {
+                        physical_bytes += crate::mem::page_up(size as u64);
+                        if physical_bytes > 8 * 1024 * 1024 { bad = MACH_MSG_VM_KERNEL; break; }
+                    }
                     let data = if a != 0 && size != 0 { mem.bytes(a, size as usize).to_vec() } else { Vec::new() };
                     descs.push(Desc::Ool { off, data });
                     off += 16;

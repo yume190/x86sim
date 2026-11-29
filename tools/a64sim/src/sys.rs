@@ -1202,7 +1202,8 @@ fn h_vm_read(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
 /// Later entries for the same range reuse the backing, so all existing aliases continue to observe writes.
 fn h_memory_entry(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let (sizep, source, permission, out, parent) = (x(c, 1), x(c, 2), x(c, 3) as u32, x(c, 4), x(c, 5) as u32);
-    if sizep == 0 || out == 0 || permission & !(7 | 0x020000 | 0x040000 | 0x080000 | 0x200000 | 0x400000) != 0 {
+    // libxpc combines VM_PROT_IS_MASK (0x40) with MAP_MEM_VM_COPY when exporting large xpc_data.
+    if sizep == 0 || out == 0 || permission & !(7 | 0x40 | 0x020000 | 0x040000 | 0x080000 | 0x200000 | 0x400000) != 0 {
         ret(c, 4); return Ok(());
     }
     let mem = c.data().mem;

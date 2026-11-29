@@ -399,6 +399,30 @@ fn h_getattrlist(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
     host_ret(c, r as i64);
     Ok(())
 }
+/// XNU thread_selfusage returns Mach CPU ticks; the guest Mach timebase is nanoseconds (1/1).
+fn h_thread_selfusage(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
+    ret(c, c.data().sys.th.current_cpu_ns());
+    Ok(())
+}
+
+/// THSC_TIME_CPI permits unavailable hardware counters and kernel time to be zero. The virtual CPU
+/// accounts its execution as user time; hardware-only and per-performance-level requests are unsupported.
+fn h_thread_selfcounts(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
+    let size = match x(c, 0) as u32 {
+        3 => 32, // struct thsc_time_cpi
+        5 => 40, // struct thsc_time_energy_cpi
+        _ => { fail(c, libc::ENOTSUP); return Ok(()); }
+    };
+    let n = (x(c, 2) as usize).min(size);
+    let dst = x(c, 1);
+    if n != 0 && dst == 0 { fail(c, libc::EFAULT); return Ok(()); }
+    let mut counts = [0u8; 40];
+    counts[16..24].copy_from_slice(&c.data().sys.th.current_cpu_ns().to_le_bytes());
+    if n != 0 { c.data().mem.bytes(dst, n).copy_from_slice(&counts[..n]); }
+    ret(c, 0);
+    Ok(())
+}
+
 fn h_setattrlist(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
     let r = unsafe {
         if name(c, i) == "fsetattrlist" {
@@ -472,6 +496,8 @@ pub fn handler(b: &str) -> Option<crate::sys::Handler> {
         "sigpending" => h_sigpending,
         "shm_open" | "shm_unlink" => h_shm,
         "setiopolicy_np" | "getiopolicy_np" => h_iopolicy,
+        "thread_selfusage" => h_thread_selfusage,
+        "thread_selfcounts" => h_thread_selfcounts,
         "darwin_check_fd_set_overflow" => h_fdset_check,
         "poll" => h_poll,
         "select" | "pselect" => h_select,

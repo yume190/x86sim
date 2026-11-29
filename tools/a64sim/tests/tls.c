@@ -9,8 +9,9 @@
 #include <unistd.h>
 
 #define CHECK(e) do { if (!(e)) { fprintf(stderr, "line %d: %s\n", __LINE__, #e); exit(1); } } while (0)
-#define KEYS 128
+#define KEYS 320
 #define CALLBACKS 512
+#define TIMERS 16
 extern void _pthread_setspecific_static(unsigned long, void *);
 extern unsigned long _pthread_qos_class_encode(unsigned int, int, unsigned long);
 extern unsigned int _pthread_qos_class_decode(unsigned long, int *, unsigned long *);
@@ -47,7 +48,7 @@ static void *worker(void *arg) {
     return (void *)11;
 }
 
-static struct { pthread_t thread; uintptr_t value; } work_threads[CALLBACKS];
+static struct { pthread_t thread; uintptr_t value; } work_threads[CALLBACKS + TIMERS];
 static unsigned work_thread_count, work_calls, reused;
 static void work(void *unused) {
     (void)unused;
@@ -57,18 +58,38 @@ static void work(void *unused) {
     for (i = 0; i < work_thread_count; ++i)
         if (pthread_equal(work_threads[i].thread, self)) break;
     if (i == work_thread_count) {
-        CHECK(i < CALLBACKS);
+        CHECK(i < CALLBACKS + TIMERS);
         work_threads[i].thread = self;
         ++work_thread_count;
     } else {
         ++reused;
     }
     CHECK((uintptr_t)pthread_getspecific(work_key) == work_threads[i].value);
+    for (unsigned k = 0; k < KEYS; ++k) {
+        uintptr_t expected = work_threads[i].value ? (work_threads[i].value << 10) + k + 1 : 0;
+        CHECK((uintptr_t)pthread_getspecific(keys[k]) == expected);
+    }
     ++work_threads[i].value;
     CHECK(pthread_setspecific(work_key, (void *)work_threads[i].value) == 0);
+    for (unsigned k = 0; k < KEYS; ++k)
+        CHECK(pthread_setspecific(keys[k], (void *)((work_threads[i].value << 10) + k + 1)) == 0);
     CHECK((uintptr_t)pthread_getspecific(work_key) == work_threads[i].value);
     ++work_calls;
     pthread_mutex_unlock(&mutex);
+}
+
+static dispatch_source_t timer_source;
+static dispatch_semaphore_t timer_done;
+static unsigned timer_calls;
+static void timer_event(void *unused) {
+    (void)unused;
+    if (timer_calls == TIMERS) return;
+    work(NULL);
+    if (++timer_calls == TIMERS) dispatch_source_cancel(timer_source);
+}
+static void timer_cancel(void *unused) {
+    (void)unused;
+    dispatch_semaphore_signal(timer_done);
 }
 
 static uint64_t mix(uint64_t digest, uint64_t value) {
@@ -129,6 +150,7 @@ int main(void) {
             }
     printf("QoS cases=%u digest=%016llx\n", cases, (unsigned long long)digest);
 
+    CHECK(work_key >= 512);
     dispatch_group_t group = dispatch_group_create();
     for (unsigned wave = 0; wave < 4; ++wave) {
         for (unsigned i = 0; i < CALLBACKS / 4; ++i)
@@ -137,7 +159,17 @@ int main(void) {
         usleep(5000);
     }
     CHECK(work_calls == CALLBACKS && reused != 0);
-    printf("workqueue calls=%u isolated=1 reused=1\n", work_calls);
+    timer_done = dispatch_semaphore_create(0);
+    dispatch_queue_t timer_queue = dispatch_queue_create("a64sim.tls.timer", DISPATCH_QUEUE_SERIAL);
+    timer_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, timer_queue);
+    CHECK(timer_source != NULL);
+    dispatch_source_set_event_handler_f(timer_source, timer_event);
+    dispatch_source_set_cancel_handler_f(timer_source, timer_cancel);
+    dispatch_source_set_timer(timer_source, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC), NSEC_PER_MSEC, 0);
+    dispatch_resume(timer_source);
+    CHECK(dispatch_semaphore_wait(timer_done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0);
+    CHECK(timer_calls == TIMERS && work_calls == CALLBACKS + TIMERS);
+    printf("workqueue calls=%d timers=%u isolated=1 reused=1\n", CALLBACKS, timer_calls);
     CHECK(pthread_setspecific((pthread_key_t)-1, (void *)1) == EINVAL);
     puts("invalid TLS setter=EINVAL");
     for (unsigned i = 0; i < KEYS; ++i) CHECK(pthread_key_delete(keys[i]) == 0);

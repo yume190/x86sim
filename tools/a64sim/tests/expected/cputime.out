@@ -1,0 +1,3 @@
+usage/clock monotonic and Mach timebase consistent
+busy CPU positive and bounded by wall; sleeping pthread excludes other pthread CPU
+selfcounts CPU monotonic; bounded copy; EFAULT/ENOTSUP
