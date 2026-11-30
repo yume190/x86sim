@@ -1,0 +1,13 @@
+[package]
+name = "a64view"
+version = "0.1.0"
+edition = "2021"
+description = "Portable native frame-ring viewer and stdin input bridge for a64sim"
+
+[dependencies]
+memmap2 = "0.9"
+same-file = "1"
+softbuffer = "0.4"
+winit = "0.30"
+
+[workspace]
