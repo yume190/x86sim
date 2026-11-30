@@ -583,7 +583,16 @@ pub(crate) fn spawn(h: &mut Host, pc: u64, arg: u64, arg1: u64, worker: bool) ->
                 mem.bytes(s, 0x4000).fill(0);
                 (s, st)
             }
-            None => (h.sys.arena.alloc(mem, 0x4000), h.sys.arena.alloc(mem, STACK_SIZE)),
+            None => {
+                let guard = h.sys.arena.reserve(STACK_SIZE + 2 * crate::mem::PAGE, crate::mem::PAGE - 1);
+                mem.zero_map(guard, STACK_SIZE + 2 * crate::mem::PAGE);
+                h.sys.arena.regions.map(guard, crate::mem::PAGE,
+                    crate::mem::Region { protection: 0, share_mode: 3, ..crate::mem::Region::anonymous(30) });
+                let stack = guard + crate::mem::PAGE;
+                let self_ = stack + STACK_SIZE;
+                h.sys.arena.regions.map(stack, STACK_SIZE + crate::mem::PAGE, crate::mem::Region::anonymous(30));
+                (self_, stack)
+            },
         };
         (self_, (stack + STACK_SIZE - 0x100) & !15, vec![0; STATE_SIZE])
     };

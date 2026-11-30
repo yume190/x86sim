@@ -1135,14 +1135,112 @@ fn h_abort(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
 
 // ---- memory -----------------------------------------------------------------------------------------------------
 
+fn vm_range(address: u64, size: u64) -> Option<(u64, u64)> {
+    let base = address & !(crate::mem::PAGE - 1);
+    if size == 0 { return (base <= crate::mem::WINDOW_HI).then_some((base, 0)); }
+    let end = address.checked_add(size)?.checked_add(crate::mem::PAGE - 1)? & !(crate::mem::PAGE - 1);
+    (end <= crate::mem::WINDOW_HI).then_some((base, end - base))
+}
+
+pub(crate) fn vm_file_object(fd: i32) -> u128 {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 { return 0; }
+    ((stat.st_dev as u64 as u128) << 64) | stat.st_ino as u128
+}
+
+/// XNU returns the containing map entry, or the next entry above a hole. Guest maps have no nested submaps.
+fn h_vm_region(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
+    let recurse = c.data().sys.thunks[i as usize].name.contains("recurse");
+    let (address, size, flavor, out, count) = (x(c, 1), x(c, 2), x(c, 3), x(c, 4), x(c, 5));
+    let mem = c.data().mem;
+    if address == 0 || size == 0 || out == 0 || count == 0 || (recurse && flavor == 0)
+        || (!recurse && x(c, 6) == 0) {
+        ret(c, 4); return Ok(());
+    }
+    if crate::kernel::mach(c.data().sys.task).task_for_name(x(c, 0) as u32) != Some(c.data().sys.task) {
+        ret(c, 4); return Ok(());
+    }
+    let available = mem.r32(count);
+    let words = if recurse {
+        if available >= 21 { 21 } else if available >= 19 { 19 } else if available >= 17 { 17 }
+        else if available >= 16 { 16 } else { ret(c, 4); return Ok(()); }
+    } else {
+        if ![9, 10].contains(&flavor) || available < 9 { ret(c, 4); return Ok(()); }
+        9
+    };
+    let Some((base, region)) = c.data().sys.arena.regions.query(mem.r64(address)) else {
+        ret(c, 1); return Ok(());
+    };
+    let share_mode = c.data().sys.arena.regions.share_mode(&region);
+    if c.data().trace {
+        eprintln!("a64sim:    vm_region query={:#x} base={base:#x} size={:#x} tag={} recurse={recurse}",
+            mem.r64(address), region.end - base, region.user_tag);
+    }
+    mem.bytes(out, words as usize * 4).fill(0);
+    mem.w32(out, region.protection);
+    mem.w32(out + 4, region.max_protection);
+    mem.w32(out + 8, region.inheritance);
+    if recurse {
+        mem.w64(out + 12, region.offset);
+        mem.w32(out + 20, region.user_tag);
+        mem.w32(out + 24, ((region.end - base) / crate::mem::PAGE) as u32);
+        mem.w32(out + 40, c.data().sys.arena.regions.references(region.object));
+        mem.bytes(out + 46, 2).copy_from_slice(&[region.external_pager as u8, share_mode]);
+        let object = if region.object == 0 { base / crate::mem::PAGE } else { region.object as u64 };
+        mem.w32(out + 56, object as u32);
+        if words >= 19 { mem.w64(out + 68, object); }
+        mem.w32(flavor, 0);
+    } else {
+        mem.w32(out + 12, matches!(share_mode, 4..=6) as u32);
+        mem.w64(out + 20, region.offset);
+        mem.w32(x(c, 6), 0);
+    }
+    mem.w64(address, base);
+    mem.w64(size, region.end - base);
+    mem.w32(count, words);
+    ret(c, 0);
+    Ok(())
+}
+
+fn h_vm_protect(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
+    let posix = c.data().sys.thunks[i as usize].name.trim_start_matches('_') == "mprotect";
+    let (address, size, maximum, protection) = if posix { (x(c, 0), x(c, 1), false, x(c, 2) as u32) }
+        else { (x(c, 1), x(c, 2), x(c, 3) != 0, x(c, 4) as u32) };
+    let kr = if protection & !(7 | 0x10 | 0x40) != 0 { 4 }
+        else if let Some((base, size)) = vm_range(address, size) {
+            if size == 0 { 0 } else { c.data_mut().sys.arena.regions.protect(base, size, protection, maximum) }
+        } else { 4 };
+    if kr == 0 && protection & 2 != 0 && size != 0 {
+        let (base, len) = vm_range(address, size).unwrap();
+        // A previously read-only MAP_SHARED mapping may now admit writes. Other guest protections are metadata.
+        unsafe { libc::mprotect(c.data().mem.ptr(base).cast(), len as usize, libc::PROT_READ | libc::PROT_WRITE); }
+    }
+    if posix && kr != 0 { fail(c, if kr == 1 { libc::ENOMEM } else if kr == 2 { libc::EACCES } else { libc::EINVAL }); }
+    else { ret(c, kr); }
+    Ok(())
+}
+
+fn h_vm_inherit(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
+    let inheritance = x(c, 3) as u32;
+    let kr = if inheritance > 2 { 4 }
+        else if let Some((base, size)) = vm_range(x(c, 1), x(c, 2)) {
+            if size == 0 || c.data_mut().sys.arena.regions.update(base, size, |r| r.inheritance = inheritance) { 0 } else { 1 }
+        } else { 4 };
+    ret(c, kr);
+    Ok(())
+}
+
 /// mmap(addr, len, prot, flags, fd, off)
 fn h_mmap(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let (addr, len, flags, off) = (x(c, 0), x(c, 1), x(c, 3) as i32, x(c, 5));
+    if len == 0 || len > crate::mem::WINDOW_HI || (flags & libc::MAP_FIXED != 0 && vm_range(addr, len).is_none()) {
+        fail(c, libc::EINVAL); return Ok(());
+    }
     let fd = hfd(c, 4);
     let fixed = flags & libc::MAP_FIXED != 0;
     let anon = flags & libc::MAP_ANON != 0;
     let mem = h(c).mem;
-    let a = if fixed { addr } else { c.data_mut().sys.arena.alloc(mem, len) };
+    let a = if fixed { addr } else { c.data_mut().sys.arena.reserve(len, crate::mem::PAGE - 1) };
     let ok = if anon {
         mem.zero_map(a, len);
         true
@@ -1161,6 +1259,19 @@ fn h_mmap(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
         mem.map_file(a, len, fd, off)
     };
     if ok && (anon || flags & libc::MAP_SHARED == 0) { c.data_mut().sys.io.forget_mapping(a, crate::mem::page_up(len)); }
+    if ok {
+        let mut region = crate::mem::Region::anonymous(if anon { (x(c, 4) >> 24) as u32 & 255 } else { 0 });
+        region.protection = x(c, 2) as u32 & 7;
+        if flags & libc::MAP_SHARED != 0 {
+            region.inheritance = 0;
+            region.share_mode = 4;
+            if !anon && unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDONLY {
+                region.max_protection &= !2;
+            }
+        } else if !anon { region.share_mode = 1; }
+        if !anon { region.external_pager = true; region.object = vm_file_object(fd); region.offset = off; }
+        c.data_mut().sys.arena.regions.map(a, crate::mem::page_up(len), region);
+    } else if !fixed { c.data_mut().sys.arena.regions.unmap(a, crate::mem::page_up(len)); }
     if c.data().trace {
         eprintln!("a64sim:    mmap {addr:#x}+{len:#x} flags {flags:#x} fd {fd} off {off:#x} -> {a:#x} {ok}");
     }
@@ -1168,9 +1279,12 @@ fn h_mmap(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     Ok(())
 }
 fn h_munmap(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
-    let (a, len) = (x(c, 0), x(c, 1));
+    let Some((a, len)) = vm_range(x(c, 0), x(c, 1)).filter(|(_, n)| *n != 0) else {
+        fail(c, libc::EINVAL); return Ok(());
+    };
     h(c).mem.zero_map(a, len);
-    c.data_mut().sys.io.forget_mapping(a, crate::mem::page_up(len));
+    c.data_mut().sys.io.forget_mapping(a, len);
+    c.data_mut().sys.arena.regions.unmap(a, len);
     ret(c, 0);
     Ok(())
 }
@@ -1178,13 +1292,21 @@ fn h_munmap(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
 fn h_vm_allocate(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let (pa, size, flags) = (x(c, 1), x(c, 2), x(c, 3));
     let mem = h(c).mem;
+    if pa == 0 { ret(c, 4); return Ok(()); }
+    if size == 0 { mem.w64(pa, 0); ret(c, 0); return Ok(()); }
     let a = if flags & 1 != 0 {
-        c.data_mut().sys.arena.alloc(mem, size)
+        if size > crate::mem::WINDOW_HI { ret(c, 3); return Ok(()); }
+        c.data_mut().sys.arena.reserve(size, crate::mem::PAGE - 1)
     } else {
-        let a = mem.r64(pa);
-        mem.zero_map(a, size);
+        let Some((a, len)) = vm_range(mem.r64(pa), size) else { ret(c, 4); return Ok(()); };
+        if flags & 0x4000 == 0 && c.data().sys.arena.regions.query(a).is_some_and(|(at, _)| at < a + len) {
+            ret(c, 3); return Ok(());
+        }
         a
     };
+    let len = vm_range(a, size).unwrap().1;
+    mem.zero_map(a, len);
+    c.data_mut().sys.arena.regions.map(a, len, crate::mem::Region::anonymous((flags >> 24) as u32 & 255));
     mem.w64(pa, a);
     c.data_mut().sys.io.forget_mapping(a, crate::mem::page_up(size));
     ret(c, 0);
@@ -1275,6 +1397,8 @@ fn h_memory_entry(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let data_offset = if permission & 0x800000 != 0 { (source - base) & !0xfff }
         else if data_flags != 0 { source - base } else { 0 };
     let mut protection = permission & 7;
+    let mut name = if use_parent { Some(parent_backing.as_ref().unwrap().1.name.clone()) } else { None };
+    let mut object_offset = 0;
     let (fd, offset) = if use_parent {
         let (fd, info) = parent_backing.unwrap();
         if base.checked_add(size).is_none_or(|end| end > info.size) {
@@ -1283,6 +1407,7 @@ fn h_memory_entry(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
         if permission & 0x40 != 0 { protection &= info.protection; }
         if protection & !info.protection != 0 { ret(c, 2); return Ok(()); }
         let Some(offset) = info.offset.checked_add(base) else { ret(c, 4); return Ok(()); };
+        object_offset = info.object_offset + base;
         (fd.into_raw_fd(), offset)
     } else {
         drop(parent_backing);
@@ -1301,8 +1426,19 @@ fn h_memory_entry(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
             }
         }
     };
-    let info = crate::mach::MemoryEntry { offset, size, data_offset, protection, access: (permission >> 24) as u8,
-        is_copy: permission & 0x020000 == 0 && permission & 0x600000 != 0 };
+    if name.is_none() {
+        let snapshot = permission & 0x200000 != 0;
+        let object = if permission & 0x020000 != 0 || snapshot { vm_file_object(fd) } else {
+            let Some((start, region)) = c.data().sys.arena.regions.query(base).filter(|(at, _)| *at <= base) else {
+                unsafe { libc::close(fd); } ret(c, 1); return Ok(());
+            };
+            object_offset = region.offset + base - start;
+            region.object
+        };
+        name = Some(c.data().sys.arena.regions.name_object(object, !snapshot));
+    }
+    let info = crate::mach::MemoryEntry { offset, object_offset, size, data_offset, protection, access: (permission >> 24) as u8,
+        is_copy: permission & 0x020000 == 0 && permission & 0x600000 != 0, name: name.unwrap() };
     let port = crate::kernel::mach(c.data().sys.task).memory_entry_port(fd, info);
     mem.w32(out, port);
     mem.w64(sizep, size - data_offset);
@@ -1366,11 +1502,10 @@ fn h_vm_remap(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     if pa == 0 || mask >= crate::mem::WINDOW_HI {
         ret(c, 4); return Ok(());
     }
+    if !c.data().sys.arena.regions.covers(base, len) { ret(c, 1); return Ok(()); }
     let mem = c.data().mem;
     let a = if flags & 1 != 0 {
-        let mask = mask | (crate::mem::PAGE - 1);
-        let a = c.data_mut().sys.arena.alloc(mem, len + mask);
-        (a + mask) & !mask
+        c.data_mut().sys.arena.reserve(len, mask)
     } else { mem.r64(pa) & !(crate::mem::PAGE - 1) };
     if a.checked_add(len).is_none_or(|end| end > crate::mem::WINDOW_HI) || (a < base + len && base < a + len) {
         ret(c, 4); return Ok(());
@@ -1388,12 +1523,29 @@ fn h_vm_remap(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
         }
         c.data_mut().sys.io.remember_mapping(a, len, fd, offset);
     }
+    let inheritance = c.data().stack_arg(2) as u32;
+    let mut current_protection = 7;
+    let mut maximum_protection = 7;
+    let mut cursor = base;
+    while cursor < base + len {
+        let (region_start, mut region) = c.data().sys.arena.regions.query(cursor).unwrap();
+        let chunk = (region.end.min(base + len)) - cursor;
+        current_protection &= region.protection;
+        maximum_protection &= region.max_protection;
+        region.offset += cursor - region_start;
+        region.inheritance = inheritance;
+        let tag = (flags >> 24) as u32 & 255;
+        if tag != 0 { region.user_tag = tag; }
+        if copy { region.share_mode = 1; }
+        c.data_mut().sys.arena.regions.map(a + cursor - base, chunk, region);
+        cursor += chunk;
+    }
     let h = c.data();
     // the mapping's first page, or with VM_FLAGS_RETURN_DATA_ADDR the source address's counterpart in it
     mem.w64(pa, if flags & 0x100000 != 0 { a + (src - base) } else { a });
     let (cur, max) = (h.stack_arg(0), h.stack_arg(1));
-    if cur != 0 { mem.w32(cur, 3); }
-    if max != 0 { mem.w32(max, 7); }
+    if cur != 0 { mem.w32(cur, current_protection); }
+    if max != 0 { mem.w32(max, maximum_protection); }
     ret(c, 0);
     Ok(())
 }
@@ -1429,11 +1581,23 @@ fn h_vm_map(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
             (crate::mem::page_up(size + data_offset), info.offset + offset, data_offset)
         }
     } else { (crate::mem::page_up(size), 0, 0) };
+    let mut region = crate::mem::Region::anonymous((flags >> 24) as u32 & 255);
+    // Apple's fixed 32-bit arguments after x7 occupy consecutive four-byte stack slots.
+    region.protection = c.data().mem.r32(c.data().sp()) & 7;
+    region.max_protection = c.data().mem.r32(c.data().sp() + 4) & 7;
+    region.inheritance = c.data().mem.r32(c.data().sp() + 8);
+    let name = backing.as_ref().map(|(_, info)| info.name.clone());
+    if let Some((_, info)) = &backing {
+        if region.protection & !info.protection != 0 || region.max_protection & !info.protection != 0 {
+            ret(c, 17); return Ok(());
+        }
+        region.object = info.name.object;
+        region.offset = info.object_offset + backing_offset - info.offset;
+        region.share_mode = if copy || (info.is_copy && !info.name.shared()) { 1 } else { 2 };
+    }
     let mem = h(c).mem;
     let a = if flags & 1 != 0 {
-        let mask = mask | (crate::mem::PAGE - 1);
-        let a = c.data_mut().sys.arena.alloc(mem, len + (mask & !(crate::mem::PAGE - 1)));
-        (a + mask) & !mask
+        c.data_mut().sys.arena.reserve(len, mask)
     } else { mem.r64(pa) };
     if a % crate::mem::PAGE != 0 || a.checked_add(len).is_none_or(|end| end > crate::mem::WINDOW_HI) {
         ret(c, 4); return Ok(());
@@ -1453,6 +1617,11 @@ fn h_vm_map(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
         mem.zero_map(a, len);
         c.data_mut().sys.io.forget_mapping(a, len);
     }
+    if let Some(name) = &name { c.data_mut().sys.arena.regions.import_object(name); }
+    c.data_mut().sys.arena.regions.map(a, len, region);
+    if c.data().trace {
+        eprintln!("a64sim:    vm_map base={a:#x} size={len:#x} flags={flags:#x} tag={} lr={:#x}", region.user_tag, x(c, 30));
+    }
     mem.w64(pa, a + data_offset);
     ret(c, 0);
     Ok(())
@@ -1467,12 +1636,17 @@ fn h_vm_deallocate(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
         };
         h(c).mem.zero_map(base, end - base);
         c.data_mut().sys.io.forget_mapping(base, end - base);
+        c.data_mut().sys.arena.regions.unmap(base, end - base);
     }
     ret(c, 0);
     Ok(())
 }
 /// vm_copy(task, src, size, dst)
 fn h_vm_copy(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
+    if !c.data().sys.arena.regions.covers(x(c, 1), x(c, 2))
+        || !c.data().sys.arena.regions.covers(x(c, 3), x(c, 2)) {
+        ret(c, 1); return Ok(());
+    }
     unsafe { std::ptr::copy(p(c, x(c, 1)), p(c, x(c, 3)), x(c, 2) as usize) };
     ret(c, 0);
     Ok(())
@@ -1573,11 +1747,13 @@ fn h_getugid(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     Ok(())
 }
 fn h_stacksize(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
-    ret(c, c.data().sys.stack_size);
+    let size = c.data().sys.th.list.iter().find(|t| t.self_ == x(c, 0)).map_or(0, |t| t.stack_size);
+    ret(c, size);
     Ok(())
 }
 fn h_stackaddr(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
-    ret(c, c.data().sys.stack_top);
+    let top = c.data().sys.th.list.iter().find(|t| t.self_ == x(c, 0)).map_or(0, |t| t.stack_top + 0x100);
+    ret(c, top);
     Ok(())
 }
 fn h_key_create(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
@@ -1989,7 +2165,7 @@ pub const DYLD_HELPERS: &[(&str, Handler)] = &[
     ("open", h_open), ("close", h_close), ("pread", h_pread), ("write", h_write), ("mmap", h_mmap),
     ("munmap", h_munmap), ("madvise", h_zero), ("stat", h_stat), ("fcntl", h_fcntl), ("ioctl", h_ioctl),
     ("issetugid", h_zero), ("getcwd", h_getcwd), ("realpath$DARWIN_EXTSN", h_realpath), ("vm_allocate", h_vm_allocate),
-    ("vm_deallocate", h_vm_deallocate), ("vm_protect", h_zero), ("vlog", h_vlog), ("vwarn", h_vlog),
+    ("vm_deallocate", h_vm_deallocate), ("vm_protect", h_vm_protect), ("vlog", h_vlog), ("vwarn", h_vlog),
     ("pthread_mutex_lock", h_zero), ("pthread_mutex_unlock", h_zero), ("mach_thread_self", crate::thread::h_thread_port),
     ("mach_port_deallocate", crate::mach::h_deallocate), ("task_self_trap", h_task_self), ("mach_timebase_info", h_timebase_info),
     ("OSAtomicCompareAndSwapPtrBarrier", h_cas), ("OSMemoryBarrier", h_noop), ("getProcessInfo", h_process_info),
@@ -2095,12 +2271,11 @@ pub fn handler(export: &str) -> Handler {
         "getuid" | "geteuid" => h_getuid,
         "getgid" | "getegid" => h_getgid,
         "csops" | "csops_audittoken" => h_csops,
-        "issetugid" | "madvise" | "posix_madvise" | "mprotect" | "msync"
+        "issetugid" | "madvise" | "posix_madvise" | "msync"
         | "disable_threadsignal" | "setrlimit" | "kdebug_trace"
         | "kdebug_trace64" | "kdebug_trace_string" | "kdebug_is_enabled" | "kdebug_typefilter" | "libkernel_init"
         | "libkernel_platform_init" | "libkernel_init_late" | "libkernel_init_after_boot_tasks" | "libkernel_voucher_init"
         | "bsdthread_register" | "proc_set_dirty" | "proc_track_dirty" | "memorystatus_control"
-        | "vm_protect" | "mach_vm_protect"
         | "task_set_special_port" | "host_set_special_port" | "workq_open" | "terminate_with_payload" => h_zero,
         "error" => h_error,
         "exit" => h_exit,
@@ -2114,6 +2289,9 @@ pub fn handler(export: &str) -> Handler {
         "vm_deallocate" | "mach_vm_deallocate" => h_vm_deallocate,
         "vm_copy" | "mach_vm_copy" => h_vm_copy,
         "vm_read" | "mach_vm_read" | "vm_read_overwrite" | "mach_vm_read_overwrite" => h_vm_read,
+        "mach_vm_region" | "vm_region" | "vm_region_64" | "mach_vm_region_recurse" | "vm_region_recurse" | "vm_region_recurse_64" => h_vm_region,
+        "mprotect" | "vm_protect" | "mach_vm_protect" => h_vm_protect,
+        "vm_inherit" | "mach_vm_inherit" => h_vm_inherit,
         "mach_make_memory_entry_64" | "mach_make_memory_entry" => h_memory_entry,
         "mach_task_self" | "task_self_trap" => h_task_self,
         "mach_host_self" | "host_self_trap" => h_host_self,
@@ -2122,7 +2300,7 @@ pub fn handler(export: &str) -> Handler {
         "mach_timebase_info" => h_timebase_info,
         "task_get_special_port" => h_task_special_port,
         "host_info" | "thread_info" | "host_statistics" | "host_statistics64"
-        | "host_get_special_port" | "mach_vm_region" | "mach_vm_region_recurse" => h_kern_failure,
+        | "host_get_special_port" => h_kern_failure,
         "mach_task_is_self" => h_task_is_self,
         "fsgetpath" | "proc_info" | "shared_region_check_np" => h_enosys,
         // libpthread (threads and locks: thread.rs)

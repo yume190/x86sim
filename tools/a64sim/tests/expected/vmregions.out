@@ -1,0 +1,17 @@
+malloc_tiny covers=1 prot=3 max=7 inherit=1 share=2 depth=0
+malloc_small covers=1 prot=3 max=7 inherit=1 share=2 depth=0
+malloc_large covers=1 prot=3 max=7 inherit=1 share=2 depth=0
+malloc_huge covers=1 prot=3 max=7 inherit=1 share=2 depth=0
+ca_147456_offset32 covers=1 prot=3 max=7 inherit=1 share=2 depth=0
+allocate_tag covers=1 prot=3 max=7 inherit=1 tag=241 share=2 depth=0 start=1 end=1 offset=0
+protect_left covers=1 prot=3 max=7 inherit=1 tag=241 share=6 depth=0 start=1 end=1 offset=0
+protect_middle covers=1 prot=1 max=7 inherit=1 tag=241 share=6 depth=0 start=1 end=1 offset=16384
+inherit_none covers=1 prot=1 max=7 inherit=2 tag=241 share=6 depth=0 start=1 end=1 offset=16384
+coalesced covers=1 prot=3 max=7 inherit=1 tag=241 share=2 depth=0 start=1 end=1 offset=0
+hole next=1 size=1
+protect_hole rc=-1 errno=12
+mmap_tag covers=1 prot=3 max=7 inherit=1 tag=242 share=2 depth=0 start=1 end=1 offset=0
+file_private covers=1 prot=1 max=7 inherit=1 tag=0 share=1 depth=0 start=1 end=1 offset=16384
+stack covers=1 prot=3 max=7 inherit=1 tag=30 share=2 depth=0 start=1 end=0 offset=0
+guard covers=1 prot=0 max=7 inherit=1 tag=30 share=3 depth=0 start=1 end=1 offset=0
+past_end kr=1

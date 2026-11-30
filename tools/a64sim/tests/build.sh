@@ -36,6 +36,7 @@
 #   filemodes file creation modes: open / openat / guarded_open*, mkfifo, shm_open under umask 022 (sys.rs, io.rs)
 #   sqlitemodes a SQLite WAL database's file modes (db, -wal, -shm) and a second connection reading it
 #   callbackwait guest callbacks that block on other threads: pthread_once / os_once / os_alloc_once, TSD destructors, atexit
+#   vmregions VM region queries across malloc, tagged mappings, protection splits, holes, files and thread stacks
 # Linux: SDK_IOS from build/linux-env.sh (sdks/iPhoneSimulator.sdk); macOS: xcrun's SDK. No pointer authentication
 # (the translator has no PAC instructions). usage: build.sh <out dir>
 set -eu
@@ -87,6 +88,7 @@ rm -f "$OUT/neonfp_cases.o"
 "$CC" $CFLAGS -O1 "$HERE/filemodes.c" -o "$OUT/filemodes"
 "$CC" $CFLAGS -O1 "$HERE/sqlitemodes.c" -lsqlite3 -o "$OUT/sqlitemodes"
 "$CC" $CFLAGS -O1 "$HERE/callbackwait.c" -o "$OUT/callbackwait"
-for t in hello neonfp threads mach spawn portsreg io launchops cgdraw simfb vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry blockloops filemodes sqlitemodes callbackwait; do
+"$CC" $CFLAGS -O1 "$HERE/vmregions.c" -o "$OUT/vmregions"
+for t in hello neonfp threads mach spawn portsreg io launchops cgdraw simfb vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry blockloops filemodes sqlitemodes callbackwait vmregions; do
     codesign -s - -f "$OUT/$t" 2>/dev/null || true  # ad-hoc signature: only needed to run it natively on a Mac
 done

@@ -77,7 +77,7 @@ pub fn report_stats(h: &Host) {
 }
 
 /// maps an image's segments at vmaddr + slide (file-backed, copy-on-write); returns its mach header's address
-fn map_image(mem: Mem, path: &str, img: &macho::Image, slide: u64) -> u64 {
+fn map_image(mem: Mem, arena: &mut mem::Arena, path: &str, img: &macho::Image, slide: u64) -> u64 {
     use std::os::fd::AsRawFd;
     let f = std::fs::File::open(path).unwrap_or_else(|e| die(format!("{path}: {e}")));
     let mut mh = 0;
@@ -95,6 +95,10 @@ fn map_image(mem: Mem, path: &str, img: &macho::Image, slide: u64) -> u64 {
                 mem.zero_map(page_end, s.vmsize - (page_end - a));
             }
         }
+        arena.regions.map(a, mem::page_up(s.vmsize), mem::Region {
+            protection: s.initprot, max_protection: s.maxprot, external_pager: s.filesize > 0,
+            object: sys::vm_file_object(f.as_raw_fd()), offset: img.slice + s.fileoff, ..mem::Region::anonymous(0)
+        });
         if s.fileoff == 0 && s.filesize > 0 {
             mh = a;
         }

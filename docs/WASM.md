@@ -286,7 +286,10 @@ flowchart TD
   copied. The 5 GB fixed cache window of x86Sim fits as is.
 - **Translation while running.** The C API `tools/a64wasm/include/a64wasm_dyn.h` translates a batch from a missing
   pc into a module importing `env.memory`, `env.table` and the helpers; the host enters each block into a pc hash
-  table in guest-invisible memory that translated code probes for indirect branches and returns.
+  table in guest-invisible memory that translated code probes for indirect branches and returns. This table has
+  2^20 slots and stops accepting new keys at 3/4 occupancy; later blocks remain in the host's `known` map and a
+  guest lookup miss returns to the dispatcher. Filling the table previously made SpringBoard's host thread spin
+  forever inserting a new key; a native sample identified that probe loop.
 - **The host's three libraries.** As on a Mac (and in x86Sim), the cache only has placeholders for
   libsystem_kernel, libsystem_platform and libsystem_pthread. a64sim generates stub dylibs from the placeholders'
   export tries: 1839 functions become `svc #i; ret` (implemented in `tools/a64sim/src/sys.rs`), data exports get
@@ -314,8 +317,9 @@ flowchart TD
   needing a batch at the same pc and table base re-reads those words and repeats those lookups, and reuses the
   module when all agree. A hit is exactly what a fresh translation would give; changed guest code misses (measured:
   hello rebuilt with another string and exit status re-translated 1 of 624 batches and printed the new text). The
-  directory is per translator build (an FNV hash of the two static libraries `build.rs` links); other builds'
-  directories are removed. hello: 10 MB.
+  directory is per translator build (an FNV hash of the two static libraries `build.rs` links), with separate batch,
+  checked-access and fusion settings below it. Stale build directories are renamed aside and removed on a background
+  thread: synchronous removal of a large cache previously stalled startup. hello: 10 MB.
 - `modules/`: wasmtime's own cache (`Config::cache`), keyed by the SHA-256 of a module's bytes and the compiler's
   settings: the module of a translation hit is loaded, not compiled. hello: 12 MB (zstd).
 
@@ -386,6 +390,10 @@ is ours, so pthread_create/join, mutexes, condition variables, rwlocks and the w
 ESTALE condition, one servicer per workloop, NOTE_WL_SYNC_WAIT/WAKE). `tests/threads.c` (4 threads x 100,000 mutex
 and os_unfair_lock increments, a condition variable, a dispatch group of 100 blocks on global queues, a serial queue,
 dispatch_after + a semaphore) prints the same as arm64 hardware.
+`pthread_once`, `os_once`, `os_alloc_once` initializers and TSD destructors run through guest continuations rather
+than nested host calls. A callback may block while another guest thread runs; concurrent once callers wait for
+initialization to finish. `callbackwait` compares blocking callbacks and four destructor rounds with native output.
+
 
 **Mach IPC [measured].** `tools/a64sim/src/mach.rs`, after XNU's osfmk/ipc: ports with receive, send and send-once
 rights and dead names, counted as XNU counts them (`ip_srights`: a name holding several user references counts
@@ -433,16 +441,23 @@ Mac mini, values measured on a Mac, host-specific ones derived from the device U
 with hardware (42 checks). The jobs also get x86Sim's host-configd (the runtime's `configd_sim -b` as the Mac's
 SystemConfiguration store, as `mksimdevice.py` does). x86Sim's simshim (`host/simshim/arm64`) goes into the jobs as
 in x86Sim (`A64SIM_DEVICE_ENV_DYLD_INSERT_LIBRARIES`) with `X86SIM_NATIVE_CSOPS=1` (no Darling underneath).
-Diagnostics: `A64SIM_TRACE=<process>` (only matching
-processes), `A64SIM_WAITGRAPH=<seconds>` (every blocked Mach receive and every port with messages waiting, with
-their owners), message traces with the destination's receiver, in-transit rights, XPC strings, descriptors and the
-bytes of small messages; abort and fault messages with the frame-pointer chain; `A64SIM_STDERR=<process>` (its
-writes to stdout / stderr, which launchd points at /dev/null; with `OS_ACTIVITY_DT_MODE` its os_log; diagnostic mode
-changes logging traffic, so progress is judged without it), `A64SIM_MACH_TRACE=1` (Mach messages only). Current
-state (standard boot, 33 jobs): backboardd presents the boot logo through SimFramebuffer (1206x2622); lsd checks in
-`com.apple.lsd.mapdb` at 299 s (image ready at 75 s; 259 s before the Weak module sharing and the port / thread
-fixes). Next: assistantd's libdispatch "Invalid wlh state", notifyd's send-possible requests (armed only when
-`sync` != 0, as XNU), IOKit routine 2806, then runningboardd -> backboardd -> SpringBoard.
+Diagnostics: `A64SIM_TRACE=<process,...>` (matching executable/job selectors), `A64SIM_WAITGRAPH=<seconds>`
+(blocked threads and queued messages with their owners, plus scheduler snapshots of other live threads including
+status, nesting depth, PC/LR/SP and snapshot age), `A64SIM_IPC_COUNTS=SpringBoard,backboardd` (message IDs, counts,
+inline bytes and complex-message counts among selected processes), `A64SIM_STDERR=<process,...>` (writes to
+stdout/stderr, which launchd points at /dev/null; with `OS_ACTIVITY_DT_MODE`, os_log too), and
+`A64SIM_MACH_TRACE=1` (Mach messages only). Diagnostic logging changes timing.
+
+**Boot status [measured, 2026-11-30, standard 33 jobs, fresh device].** backboardd presents the Apple logo through
+SimFramebuffer (1206x2622); SpringBoard receives a valid 7-byte display-state memory entry, passes LaunchServices
+initialization and starts `WidgetRenderer_Default.app`. The latest verification still shows the Apple logo:
+SpringBoard stops on unsupported instruction `0x2eca2580` in RenderBox at `0x1e8f554d8`. FP16 translator support
+is under Native/guest comparison, not yet verified for that original instruction. Separately, QuartzCore's
+`mach_vm_region` BASIC_INFO_64 query previously always failed; the region-map patch matches Native for its
+147456-byte allocation at offset 32. `vmregions` matches Native across all 17 output lines; malloc's allocator-
+chosen user tag is not fixed by the test, while explicitly tagged mappings still check their tags. The complete
+suite passed 74 checks with the VM patch. FP16 support remains under verification; the combined changes have not
+been verified in an integrated boot.
 
 Build and run (macOS arm64). The runtime is the one `runtime-fetch.py` downloads, as in x86Sim (no Mac, no Apple
 ID; needs `ipsw` and 7-Zip). The suite passes on it (42/42, iOS 27.2 24B8117); with 26 checks it passed the same on
@@ -540,7 +555,9 @@ and copies nothing from it.
 - AOT tool (`a64wasm`): FP operations that need the soft-float / crypto helpers stop the run (exit 122; a64sim has
   them); exclusives and LSE atomics assume one thread.
 - AOT tool: no dynamic linking; binaries with imports are refused. No `LC_UNIXTHREAD` start-up beyond setting pc.
-- a64sim: see section 6 (macOS host, one thread, no Mach IPC, no signals).
+- a64sim: macOS host; guest processes have separate wasmtime stores and host threads, with cooperative guest pthreads,
+  Mach IPC and partial signal support (section 6). Linux/Windows syscall adaptation and the complete iOS GPU path
+  remain unfinished.
 - Static block discovery: a computed branch to a target nobody pointed at is a miss (AOT exit 121; hybrid
   interprets it, if the interpreter can).
 - AOT tool: guest argv is fixed at translation time (`--argv`); the runner's WASI arguments are not read by the guest.

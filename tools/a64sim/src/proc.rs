@@ -265,6 +265,12 @@ fn run_image(s: &mut Start) -> Result<i32> {
     // ---- the thread: pthread_t, TSD (tpidrro_el0), errno, stack
     let caps = crate::commpage(mem);
     let h = store.data_mut();
+    h.sys.arena.regions.map(0, mem::WINDOW_LO, mem::Region {
+        protection: 0, max_protection: 0, share_mode: 3, ..mem::Region::anonymous(0)
+    });
+    h.sys.arena.regions.map(0xF_FFFF_C000, mem::PAGE, mem::Region {
+        protection: 1, max_protection: 1, ..mem::Region::anonymous(0)
+    });
     let self_ = h.sys.arena.alloc(mem, 0x4000);
     let tsd = self_ + 0x1000;
     let errno = self_ + 0x800;
@@ -272,7 +278,11 @@ fn run_image(s: &mut Start) -> Result<i32> {
     mem.w64(tsd + 8, errno); // slot 1: errno pointer
     mem.w64(tsd + 24, sys::THREAD_PORT); // slot 3: mach thread self
     let stack_size = h.sys.stack_size;
-    let stack = h.sys.arena.alloc(mem, stack_size);
+    let guard = h.sys.arena.reserve(stack_size + mem::PAGE, mem::PAGE - 1);
+    mem.zero_map(guard, stack_size + mem::PAGE);
+    h.sys.arena.regions.map(guard, mem::PAGE, mem::Region { protection: 0, share_mode: 3, ..mem::Region::anonymous(30) });
+    let stack = guard + mem::PAGE;
+    h.sys.arena.regions.map(stack, stack_size, mem::Region::anonymous(30));
     let stack_top = (stack + stack_size - 0x100) & !15;
     h.sys.self_ = self_;
     h.sys.tsd = tsd;
@@ -351,12 +361,12 @@ fn run_image(s: &mut Start) -> Result<i32> {
     if main_img.lo() < mem::WINDOW_LO {
         bail!("{exe}: segments below {:#x} (not a 64-bit PIE executable with __PAGEZERO)", mem::WINDOW_LO);
     }
-    let main_mh = crate::map_image(mem, &exe, &main_img, 0);
+    let main_mh = crate::map_image(mem, &mut h.sys.arena, &exe, &main_img, 0);
     let dyld_path = format!("{root}/usr/lib/dyld_sim");
     let dyld_img = macho::parse(&std::fs::read(&dyld_path)?).map_err(|e| format_err!("{dyld_path}: {e}"))?;
-    let dyld_base = h.sys.arena.alloc(mem, dyld_img.hi() - dyld_img.lo());
+    let dyld_base = h.sys.arena.reserve(dyld_img.hi() - dyld_img.lo(), mem::PAGE - 1);
     let slide = dyld_base.wrapping_sub(dyld_img.lo());
-    let dyld_mh = crate::map_image(mem, &dyld_path, &dyld_img, slide);
+    let dyld_mh = crate::map_image(mem, &mut h.sys.arena, &dyld_path, &dyld_img, slide);
     let dyld_entry = dyld_img.unixthread_pc.ok_or_else(|| format_err!("dyld_sim has no LC_UNIXTHREAD"))?.wrapping_add(slide);
     if std::env::var_os("A64SIM_PROFILE").is_some() {
         eprintln!("a64sim: profile_image task={} path={} mh={dyld_mh:#x} entry={dyld_entry:#x}", s.task, dyld_path);

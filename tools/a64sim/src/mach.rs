@@ -154,15 +154,17 @@ struct Port {
 }
 
 /// Metadata travels with the port, so transferred send rights describe the same shared-memory range.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct MemoryEntry {
     pub offset: u64,
+    pub object_offset: u64,
     pub size: u64,
     pub data_offset: u64,
     /// XNU's entry-list flavor (MAP_MEM_VM_COPY or MAP_MEM_VM_SHARE), rather than a single VM object.
     pub is_copy: bool,
     pub protection: u32,
     pub access: u8,
+    pub name: crate::mem::ObjectName,
 }
 
 /// ports the host serves in place of a process
@@ -383,7 +385,7 @@ impl Mach {
         if entry.send == 0 { return None; }
         let (fd, info) = self.ports[entry.port?].memory.as_ref()?;
         let copy = unsafe { libc::dup(fd.as_raw_fd()) };
-        (copy >= 0).then(|| (unsafe { OwnedFd::from_raw_fd(copy) }, *info))
+        (copy >= 0).then(|| (unsafe { OwnedFd::from_raw_fd(copy) }, info.clone()))
     }
     /// MAP_MEM_ONLY changes an object's cache access without creating another memory-entry right.
     pub fn memory_entry_cache(&mut self, name: u32, access: u8) -> u64 {
@@ -2262,7 +2264,12 @@ fn h_fileport_makefd(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
 /// MIG's OOL buffers use the same deallocation semantics as vm_deallocate (sys.rs).
 fn h_mig_deallocate(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     if x(c, 1) != 0 {
-        c.data().mem.zero_map(x(c, 0), x(c, 1));
+        let base = x(c, 0) & !(crate::mem::PAGE - 1);
+        let end = crate::mem::page_up(x(c, 0) + x(c, 1));
+        let h = c.data_mut();
+        h.mem.zero_map(base, end - base);
+        h.sys.arena.regions.unmap(base, end - base);
+        h.sys.io.forget_mapping(base, end - base);
     }
     ret(c, KERN_SUCCESS);
     Ok(())

@@ -29,6 +29,7 @@ pub struct Segment {
     pub vmsize: u64,
     pub fileoff: u64,
     pub filesize: u64,
+    pub maxprot: u32,
     pub initprot: u32,
 }
 
@@ -86,6 +87,7 @@ pub fn parse(file: &[u8]) -> Result<Image, String> {
                     vmsize: u64at(h, lc + 32),
                     fileoff: u64at(h, lc + 40),
                     filesize: u64at(h, lc + 48),
+                    maxprot: u32at(h, lc + 56),
                     initprot: u32at(h, lc + 60),
                 };
                 if !(s.initprot == 0 && s.filesize == 0) {
