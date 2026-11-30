@@ -1,6 +1,7 @@
 pipe timeouts poll=0 select=0 pselect=0
 vectors hello world
 cooperative poll/select ready
+cooperative read pipe/socket; nonblocking, zero-count and EOF
 SCM_RIGHTS fd pipe=R
 accept getsockname/getpeername TCP round trip
 positioned hello world offset=0

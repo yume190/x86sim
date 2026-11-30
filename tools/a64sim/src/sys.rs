@@ -369,6 +369,23 @@ fn h_pathcall(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
     Ok(())
 }
 fn h_read(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
+    let fd = hfd(c, 0);
+    // Never park all guest pthreads while one waits for a pipe/socket. Like accept(), retry the svc after a short
+    // scheduler sleep. Zero-count reads, EOF/errors and O_NONBLOCK retain the host's result.
+    if x(c, 2) != 0 {
+        let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        if unsafe { libc::poll(&mut poll, 1, 0) } == 0 {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags >= 0 && flags & libc::O_NONBLOCK == 0 {
+                crate::thread::take_wake(c);
+                let guest_fd = x(c, 0) as i32;
+                crate::thread::block_described(c, crate::thread::Wait::Sleep,
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(2)),
+                    |h| Some(format!("read {}", h.sys.fds.describe(guest_fd))));
+                return Ok(());
+            }
+        }
+    }
     note_fd_wait(c, "read");
     let r = unsafe { libc::read(hfd(c, 0), p(c, x(c, 1)) as *mut _, x(c, 2) as usize) };
     host_ret(c, r as i64);

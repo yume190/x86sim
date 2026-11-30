@@ -393,6 +393,11 @@ dispatch_after + a semaphore) prints the same as arm64 hardware.
 `pthread_once`, `os_once`, `os_alloc_once` initializers and TSD destructors run through guest continuations rather
 than nested host calls. A callback may block while another guest thread runs; concurrent once callers wait for
 initialization to finish. `callbackwait` compares blocking callbacks and four destructor rounds with native output.
+Blocking `read` checks descriptor readiness and parks only its guest thread before retrying; nonblocking errors,
+zero-length reads and EOF retain the native result. The simhid client previously entered host `libc::read` waiting
+for another command and stopped every backboardd guest thread (confirmed by a native sample). `tests/io.c` now
+checks delayed pipe/socket writers without a preceding poll/select, as well as the nonblocking/zero-length/EOF paths.
+
 
 
 **Mach IPC [measured].** `tools/a64sim/src/mach.rs`, after XNU's osfmk/ipc: ports with receive, send and send-once
@@ -448,16 +453,18 @@ inline bytes and complex-message counts among selected processes), `A64SIM_STDER
 stdout/stderr, which launchd points at /dev/null; with `OS_ACTIVITY_DT_MODE`, os_log too), and
 `A64SIM_MACH_TRACE=1` (Mach messages only). Diagnostic logging changes timing.
 
-**Boot status [measured, 2026-11-30, standard 33 jobs, fresh device].** backboardd presents the Apple logo through
-SimFramebuffer (1206x2622); SpringBoard receives a valid 7-byte display-state memory entry, passes LaunchServices
-initialization and starts `WidgetRenderer_Default.app`. The last completed boot still shows the Apple logo:
-SpringBoard stops on unsupported instruction `0x2eca2580` in RenderBox at `0x1e8f554d8`. The FP16 patch now
-matches all 3344 Native oracle rows, including that encoding and FPCR rounding/FZ16/DN settings. QuartzCore's
-`mach_vm_region` BASIC_INFO_64 query previously always failed; the region-map patch matches Native for its
-147456-byte allocation at offset 32. `vmregions` matches Native across all 17 output lines; malloc's allocator-
-chosen user tag is not fixed by the test, while explicitly tagged mappings still check their tags. The complete
-suite passed 76 checks with the final VM/FP16 runner, including the 3344-row FP16 recording. The integrated boot is
-still in progress using the earlier checkpoint that passed the 496-row RenderBox subset.
+**Boot status [measured, iOS 27.2 24B8117, standard 33 jobs, fresh device].** SpringBoard renders the home screen
+with the status bar, app icons, Search and Dock through SimFramebuffer (1206x2622, frame 23). It is still executing
+at the 900-second deadline. The RenderBox FP16 error does not recur, and `failed to query region` occurs zero times.
+The image is incomplete: the two widgets are white, Calendar's icon is blank, and the wallpaper is black. The known
+assistantd null-pointer fault still occurs. This verifies home rendering, not yet launching and leaving an app.
+
+The final VM/FP16 runner passes 76 suite checks, including all 3344 FP16 Native oracle rows (rounding/FZ16/DN,
+FPSR/NZCV, and RenderBox encoding `0x2eca2580`). `vmregions` matches all 17 Native rows, covering CoreAnimation's
+147456-byte allocation at offset 32; allocator-chosen malloc tags are not fixed, while explicit tags are checked.
+Native app launch/Home interaction is under verification. The first click test exposed the blocking-read issue
+described above; the corrected runner passes all 76 suite checks. The successful home boot artifacts are in
+`tools/a64sim/target/work/renderbox-vm-boot-qnq0ai1q/` (`frame.png`, `command.json`, `result.json`, `stderr.log`).
 
 Build and run (macOS arm64). The runtime is the one `runtime-fetch.py` downloads, as in x86Sim (no Mac, no Apple
 ID; needs `ipsw` and 7-Zip). The suite passes on it (42/42, iOS 27.2 24B8117); with 26 checks it passed the same on

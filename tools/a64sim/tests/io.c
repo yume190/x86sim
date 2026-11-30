@@ -244,6 +244,25 @@ int main(int argc, char **argv) {
     CHECK(pthread_join(t, NULL) == 0);
     puts("cooperative poll/select ready");
 
+    // A blocking read must let the other pthread run, without a poll/select in the caller first.
+    CHECK(read(fds[0], NULL, 0) == 0);
+    CHECK(pthread_create(&t, NULL, delayed_write, &fds[1]) == 0);
+    CHECK(read(fds[0], &ch, 1) == 1 && ch == '!');
+    CHECK(pthread_join(t, NULL) == 0);
+    int readflags = fcntl(fds[0], F_GETFL);
+    CHECK(readflags >= 0 && fcntl(fds[0], F_SETFL, readflags | O_NONBLOCK) == 0);
+    errno = 0;
+    CHECK(read(fds[0], &ch, 1) == -1 && errno == EAGAIN);
+    CHECK(fcntl(fds[0], F_SETFL, readflags) == 0);
+    int stream[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, stream) == 0);
+    CHECK(pthread_create(&t, NULL, delayed_write, &stream[1]) == 0);
+    CHECK(read(stream[0], &ch, 1) == 1 && ch == '!');
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(shutdown(stream[1], SHUT_WR) == 0 && read(stream[0], &ch, 1) == 0);
+    CHECK(close(stream[0]) == 0 && close(stream[1]) == 0);
+    puts("cooperative read pipe/socket; nonblocking, zero-count and EOF");
+
     int sockets[2];
     CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sockets) == 0);
     char control[CMSG_SPACE(sizeof(int))] = {0};
