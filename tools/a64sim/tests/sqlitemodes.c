@@ -1,4 +1,4 @@
-// SQLite creates WAL/-shm files through guarded opens; another connection must be able to reopen them.
+// SQLite WAL/-shm permissions must allow a second concurrent connection to read the committed data.
 #include <errno.h>
 #include <fcntl.h>
 #include <sqlite3.h>
@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
 
 #define CHECK(e) do { if (!(e)) { fprintf(stderr, "line %d: %s\n", __LINE__, #e); exit(1); } } while (0)
 

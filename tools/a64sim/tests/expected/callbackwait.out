@@ -1,0 +1,9 @@
+pthread_once initialized=7 calls=1 destructors=0
+os_once initialized=7 calls=1 destructors=0
+os_alloc_once initialized=7 calls=1 destructors=0
+tsd_return initialized=7 calls=1 destructors=4
+tsd_exit initialized=7 calls=1 destructors=4
+qsort initialized=7 calls=1 destructors=0
+bsearch initialized=7 calls=1 destructors=0
+cxa_atexit initialized=7 calls=1
+atexit initialized=7 calls=1

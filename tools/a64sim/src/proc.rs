@@ -215,9 +215,9 @@ fn run_image(s: &mut Start) -> Result<i32> {
     let image_started = std::time::Instant::now();
     let boot = BOOT.get().expect("BOOT");
     let (root, engine) = (boot.root.as_str(), &boot.engine);
-    // A job label also selects its xpcproxy phase, before the requested executable is installed.
-    let matches = |var: &str| std::env::var(var).is_ok_and(|n| !n.is_empty()
-        && (s.exe.contains(&n) || s.argv.iter().any(|a| a.contains(&n))));
+    // Comma-separated executable/job selectors also match a job's xpcproxy phase.
+    let matches = |var: &str| std::env::var(var).is_ok_and(|names| names.split(',').filter(|n| !n.is_empty())
+        .any(|n| s.exe.contains(n) || s.argv.iter().any(|a| a.contains(n))));
     let (trace, echo) = (boot.trace || matches("A64SIM_TRACE"), matches("A64SIM_STDERR"));
     let exe = s.exe.clone();
     // ---- the 64 GB memory64 and the table every batch module shares

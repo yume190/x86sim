@@ -8,7 +8,7 @@
 //! needs conversions there.
 
 use crate::mem::{Arena, Mem};
-use crate::vm::{call_guest, Host};
+use crate::vm::Host;
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use wasmtime::{bail, Caller, Result};
@@ -1642,33 +1642,34 @@ fn h_setspecific(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
 /// pthread_once(once_t*, fn): our "done" mark is the second word
 fn h_pthread_once(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let (o, f) = (x(c, 0), x(c, 1));
+    if crate::thread::once_wait(c, o + 8) { return Ok(()); }
     if h(c).mem.r64(o + 8) != 0x0d0e {
-        h(c).mem.w64(o + 8, 0x0d0e);
-        call_guest(c, f, &[])?;
-    }
-    ret(c, 0);
+        crate::thread::begin_once(c.data_mut(), o + 8, 0x0d0e, f, None, 0);
+    } else { ret(c, 0); }
     Ok(())
 }
 /// _os_once(pred*, ctxt, func) / dispatch_once_f style: *pred = ~0 when done
 fn h_os_once(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let (pred, ctx, f) = (x(c, 0), x(c, 1), x(c, 2));
+    if crate::thread::once_wait(c, pred) { return Ok(()); }
     if h(c).mem.r64(pred) != u64::MAX {
-        h(c).mem.w64(pred, u64::MAX);
-        call_guest(c, f, &[ctx])?;
-    }
+        crate::thread::begin_once(c.data_mut(), pred, u64::MAX, f, Some(ctx), 0);
+    } else { ret(c, 0); }
     Ok(())
 }
 /// _os_alloc_once(struct { long once; void *ptr; } *slot, size, init): the slot's zeroed allocation
 fn h_os_alloc_once(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let (slot, size, init) = (x(c, 0), x(c, 1), x(c, 2));
+    if crate::thread::once_wait(c, slot) { return Ok(()); }
     let mem = h(c).mem;
     if mem.r64(slot) != u64::MAX {
         let a = c.data_mut().sys.arena.alloc(mem, size);
         mem.w64(slot + 8, a);
-        mem.w64(slot, u64::MAX);
         if init != 0 {
-            call_guest(c, init, &[a])?;
+            crate::thread::begin_once(c.data_mut(), slot, u64::MAX, init, Some(a), a);
+            return Ok(());
         }
+        mem.w64(slot, u64::MAX);
     }
     ret(c, mem.r64(slot + 8));
     Ok(())

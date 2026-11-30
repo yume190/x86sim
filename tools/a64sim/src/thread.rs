@@ -5,9 +5,8 @@
 //!   - when a host call blocks (a lock held by another thread, a semaphore at 0, a sleep): the handler sets the pc
 //!     back to the svc instruction and raises CpuState.halt, the block's CheckHalt returns to the dispatcher, and the
 //!     thread runs that svc again once woken (the handler then sees `woken` / `timed_out`).
-//! The dispatcher (vm::run_until) asks `schedule` for the next thread. A thread that is inside a host call that
-//! called back into guest code (call_guest: pthread_once, os_once, ...) has host frames on the stack: only its own
-//! innermost dispatcher loop may run it.
+//! The dispatcher (vm::run_until) asks `schedule` for the next thread. Hosted initializers and TSD destructors
+//! return through a guest thunk, leaving no nested host dispatcher frame that could prevent another thread running.
 //!
 //! libsystem_pthread is ours (the simulator takes it from the host), so pthread_create, mutexes, condition variables
 //! and the workqueue libdispatch drives are implemented here directly; ulock and Mach semaphores are the kernel's.
@@ -37,6 +36,7 @@ pub enum Wait {
     Ulock(u64),
     Semaphore(u32),
     Join(usize),
+    Once(u64),
     Sleep,
     Signal,
     Kqueue(i64),
@@ -51,6 +51,17 @@ pub enum Status {
     Runnable,
     Blocked(Wait, Option<Instant>),
     Done,
+}
+
+enum CallbackKind {
+    Once { predicate: u64, done: u64, result: u64 },
+    TsdDestructor,
+}
+
+struct GuestCallback {
+    pc: u64,
+    lr: u64,
+    kind: CallbackKind,
 }
 
 pub struct Thread {
@@ -77,6 +88,9 @@ pub struct Thread {
     pub kevent_return: Option<(u64, u64)>,
     /// Host CPU consumed while this guest pthread was running; parked workqueue workers retain it.
     pub cpu_ns: u64,
+    callbacks: Vec<GuestCallback>,
+    /// Destructor round and next key; retained while a destructor runs or blocks in guest code.
+    tsd_cleanup: Option<(u8, usize)>,
 }
 
 impl Thread {
@@ -109,6 +123,8 @@ pub struct Threads {
     free_stacks: Vec<(u64, u64)>, // (pthread_t page, stack base) of ended threads
     pub switches: u64,
     cpu_started: Option<u64>,
+    callback_return: u64,
+    once_active: HashMap<u64, usize>,
 }
 
 impl Threads {
@@ -119,6 +135,7 @@ impl Threads {
             stack_top, stack_size, loops: 0, woken: false, timed_out: false, cond: None, retval: 0, worker: false,
             kevent_return: None,
             cpu_ns: 0,
+            callbacks: Vec::new(), tsd_cleanup: None,
             name: [0; 64],
             sched_policy: libc::SCHED_OTHER, sched_priority: 31,
         });
@@ -282,43 +299,101 @@ pub fn schedule(h: &mut Host, owner: usize) -> Result<()> {
 /// the running thread returned from its start function (pc == THREAD_EXIT_PC): x0 is its result; a kevent worker's
 /// returned events are changes to the workqueue's kqueue
 pub fn finish_current(cx: &mut impl wasmtime::AsContextMut<Data = Host>) -> Result<()> {
-    let (cur, rv, worker) = {
-        let ctx = cx.as_context();
-        let h = ctx.data();
-        let cur = h.sys.th.cur;
-        (cur, h.x(0), h.sys.th.list[cur].worker)
+    finish_exit(cx.as_context_mut().data_mut());
+    Ok(())
+}
+
+/// Call as an ordinary guest callee: its ABI preserves SP and callee-saved registers. The return thunk restores
+/// the intercepted call's PC/LR, so even mutually waiting callbacks can resume in any scheduling order.
+fn begin_callback(h: &mut Host, function: u64, argument: Option<u64>, kind: CallbackKind) {
+    if h.sys.th.callback_return == 0 {
+        let svc = h.sys.add_thunk("guest_callback_return", h_callback_return);
+        let stub = h.sys.arena.alloc(h.mem, 8);
+        h.mem.w32(stub, 0xd4000001 | svc << 5);
+        h.mem.w32(stub + 4, 0xd65f03c0);
+        h.sys.th.callback_return = stub;
+    }
+    let frame = GuestCallback { pc: h.pc(), lr: h.x(30), kind };
+    h.sys.th.list[h.sys.th.cur].callbacks.push(frame);
+    if let Some(argument) = argument { h.set_x(0, argument); }
+    h.set_x(30, h.sys.th.callback_return);
+    h.set_pc(function);
+    h.mem.w32(STATE + K_HALT, 1);
+}
+
+fn h_callback_return(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
+    let h = c.data_mut();
+    let Some(frame) = h.sys.th.list[h.sys.th.cur].callbacks.pop() else {
+        bail!("guest callback returned without a continuation");
     };
-    if !worker || !*WQ_REUSE { cleanup_tsd(cx)?; }
-    let mut ctx = cx.as_context_mut();
-    let h = ctx.data_mut();
+    h.set_pc(frame.pc);
+    h.set_x(30, frame.lr);
+    match frame.kind {
+        CallbackKind::Once { predicate, done, result } => {
+            h.mem.w64(predicate, done);
+            h.sys.th.once_active.remove(&predicate);
+            wake(h, Wait::Once(predicate), usize::MAX);
+            h.set_x(0, result);
+        }
+        CallbackKind::TsdDestructor => finish_exit(h),
+    }
+    h.mem.w32(STATE + K_HALT, 1);
+    Ok(())
+}
+
+/// A once predicate becomes done only after the initializer returns; other callers wait on its owner.
+pub(crate) fn once_wait(c: &mut Caller<'_, Host>, predicate: u64) -> bool {
+    take_wake(c);
+    if c.data().sys.th.once_active.contains_key(&predicate) {
+        block(c, Wait::Once(predicate), None);
+        true
+    } else { false }
+}
+
+pub(crate) fn begin_once(h: &mut Host, predicate: u64, done: u64, function: u64, argument: Option<u64>, result: u64) {
+    h.sys.th.once_active.insert(predicate, h.sys.th.cur);
+    begin_callback(h, function, argument, CallbackKind::Once { predicate, done, result });
+}
+
+fn finish_exit(h: &mut Host) {
+    let cur = h.sys.th.cur;
+    if h.sys.th.list[cur].tsd_cleanup.is_none() {
+        h.sys.th.list[cur].retval = h.x(0);
+        h.sys.th.list[cur].tsd_cleanup = Some((0, 0));
+    }
+    if (!h.sys.th.list[cur].worker || !*WQ_REUSE) && cleanup_tsd(h) { return; }
+    let rv = h.sys.th.list[cur].retval;
+    h.sys.th.list[cur].tsd_cleanup = None;
     if let Some((argp, np)) = h.sys.th.list[cur].kevent_return.take() {
         crate::kq::worker_return(h, argp, np);
     }
     end_thread(h, cur, rv);
-    Ok(())
 }
 
 /// Native libpthread clears each value before calling out, repeating dynamic then static keys for four rounds.
-fn cleanup_tsd(cx: &mut impl wasmtime::AsContextMut<Data = Host>) -> Result<()> {
-    for _ in 0..4 {
-        for key in (256..768).chain(125..210).chain(10..256) {
-            let callback = {
-                let ctx = cx.as_context();
-                let h = ctx.data();
-                let encoded = h.sys.th.keys.0[key];
-                let at = h.sys.tsd + 8 * key as u64;
-                let value = h.mem.r64(at);
-                if encoded != 0 && value != 0 {
-                    h.mem.w64(at, 0);
-                    (!encoded != 0).then_some((!encoded, value))
-                } else { None }
-            };
-            if let Some((destructor, value)) = callback {
-                crate::vm::call_guest(cx, destructor, &[value])?;
+/// Advance the cursor before calling the destructor, which can block or repopulate a key for the next round.
+fn cleanup_tsd(h: &mut Host) -> bool {
+    let cur = h.sys.th.cur;
+    loop {
+        let (round, index) = h.sys.th.list[cur].tsd_cleanup.unwrap();
+        if round == 4 { return false; }
+        if index == 843 {
+            h.sys.th.list[cur].tsd_cleanup = Some((round + 1, 0));
+            continue;
+        }
+        let key = if index < 512 { 256 + index } else if index < 597 { 125 + index - 512 } else { 10 + index - 597 };
+        h.sys.th.list[cur].tsd_cleanup = Some((round, index + 1));
+        let encoded = h.sys.th.keys.0[key];
+        let at = h.sys.tsd + 8 * key as u64;
+        let value = h.mem.r64(at);
+        if encoded != 0 && value != 0 {
+            h.mem.w64(at, 0);
+            if !encoded != 0 {
+                begin_callback(h, !encoded, Some(value), CallbackKind::TsdDestructor);
+                return true;
             }
         }
     }
-    Ok(())
 }
 
 fn end_thread(h: &mut Host, t: usize, rv: u64) {
@@ -405,6 +480,7 @@ fn describe_wait(h: &Host, w: Wait) -> String {
         }
         Wait::Ulock(a) => format!("ulock addr={a:#x} value32_at_block={:#x}", h.mem.r32(a)),
         Wait::Semaphore(id) => format!("semaphore id={id:#x} count_at_block={:?}", h.sys.th.sems.get(&id)),
+        Wait::Once(a) => format!("once predicate={a:#x} owner_thread={:?}", h.sys.th.once_active.get(&a)),
         Wait::Join(i) => match h.sys.th.list.get(i) {
             Some(t) => format!("join target_thread={i} pthread={:#x} port={:#x} status_at_block={:?}", t.self_, t.port, t.status),
             None => format!("join target_thread={i}"),
@@ -518,6 +594,7 @@ pub(crate) fn spawn(h: &mut Host, pc: u64, arg: u64, arg1: u64, worker: bool) ->
             state: st, status: Status::Runnable, self_, tsd, errno, port, stack_top, stack_size: STACK_SIZE, loops: 0,
             woken: false, timed_out: false, cond: None, retval: 0, worker, kevent_return: None,
             cpu_ns: 0,
+            callbacks: Vec::new(), tsd_cleanup: None,
             name: [0; 64], sched_policy: libc::SCHED_OTHER, sched_priority: 31,
         });
     }
@@ -547,13 +624,16 @@ fn h_create(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
 /// pthread_exit(value). The main thread may end too (dispatch_main does): the process goes on with its other threads
 /// and exits with status 0 when the last one ends.
 fn h_exit_thread(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
-    let (t, v) = (cur(c), x(c, 0));
-    if c.data().sys.th.list[t].loops > 1 {
-        bail!("pthread_exit inside a host callback is not supported");
+    let h = c.data_mut();
+    let cur = h.sys.th.cur;
+    // pthread_exit from an initializer abandons that call; another pthread_once caller may initialize again.
+    while let Some(frame) = h.sys.th.list[cur].callbacks.pop() {
+        if let CallbackKind::Once { predicate, .. } = frame.kind {
+            h.sys.th.once_active.remove(&predicate);
+            wake(h, Wait::Once(predicate), usize::MAX);
+        }
     }
-    cleanup_tsd(c)?;
-    end_thread(c.data_mut(), t, v);
-    let h = c.data();
+    finish_exit(h);
     h.mem.w32(STATE + K_HALT, 1);
     Ok(())
 }
