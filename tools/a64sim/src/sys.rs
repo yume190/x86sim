@@ -291,6 +291,7 @@ fn h_pathcall(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
         match b {
             "mkdir" => libc::mkdir(cpath(c, 0).as_ptr(), a1 as libc::mode_t) as i64,
             "mkdirat" => libc::mkdirat(hdirfd(c, 0), cpath(c, 1).as_ptr(), a2 as libc::mode_t) as i64,
+            "mkfifo" => libc::mkfifo(cpath(c, 0).as_ptr(), a1 as libc::mode_t) as i64,
             "rmdir" => libc::rmdir(cpath(c, 0).as_ptr()) as i64,
             "unlink" => libc::unlink(cpath(c, 0).as_ptr()) as i64,
             "unlinkat" => libc::unlinkat(hdirfd(c, 0), cpath(c, 1).as_ptr(), a2 as i32) as i64,
@@ -1782,13 +1783,13 @@ fn h_bitscan(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
     ret(c, r as u64);
     Ok(())
 }
-/// guarded_open_np(path, *guard, guardflags, flags, mode) / guarded_open_dprotected_np(path, *guard, guardflags,
-/// flags, class, dpflags, mode): an open whose fd is guarded (the guard is not enforced here)
-fn h_guarded_open(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
-    let dp = c.data().sys.thunks[i as usize].name.contains("dprotected");
+/// guarded_open_np / guarded_open_dprotected_np: mode is the first variadic argument for both APIs.
+/// The guard is not enforced here; file creation still uses Darwin arm64's stack-based vararg ABI.
+fn h_guarded_open(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let path = h(c).mem.cstr(x(c, 0));
-    let mode = if dp { x(c, 6) } else { x(c, 4) } as u32;
-    open_path(c, &path, x(c, 3) as i32, mode, None);
+    let flags = x(c, 3) as i32;
+    let mode = if flags & libc::O_CREAT != 0 { h(c).stack_arg(0) as u32 } else { 0 };
+    open_path(c, &path, flags, mode, None);
     Ok(())
 }
 /// guarded_close_np(fd, *guard)
@@ -2066,7 +2067,7 @@ pub fn handler(export: &str) -> Handler {
         "ioctl" => h_ioctl,
         "access" => h_access,
         "pathconf" | "fpathconf" => h_pathconf,
-        "faccessat" | "mkdir" | "mkdirat" | "rmdir" | "unlink" | "unlinkat" | "rename" | "renameat" | "symlink" | "link" | "readlink"
+        "faccessat" | "mkdir" | "mkdirat" | "mkfifo" | "rmdir" | "unlink" | "unlinkat" | "rename" | "renameat" | "symlink" | "link" | "readlink"
         | "readlinkat" | "chmod" | "fchmod" | "fchmodat" | "chown" | "lchown" | "fchown" | "fchownat" | "truncate"
         | "ftruncate" | "fsync" | "fdatasync" | "flock" | "utimes" | "futimes" | "chdir" | "fchdir" | "umask" | "statfs"
         | "statfs64" | "fstatfs" | "fstatfs64" | "getdirentries64" | "socket" | "connect" | "bind" | "listen" | "sendto"

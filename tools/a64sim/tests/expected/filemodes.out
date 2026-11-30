@@ -1,0 +1,10 @@
+open: mode=644
+openat: mode=644
+open_dprotected_np: mode=644
+guarded_open_np: mode=644
+guarded_open_dprotected_np: mode=644
+mkdir: rc=0 mode=755 stat=0 errno=0
+mkfifo: rc=0 mode=644 stat=0 errno=0
+shm_open: mode=666
+sem_open: waits=0/0/-1 errno=35 reopened=0
+fcntl/ioctl: nonblock=1 available=3
