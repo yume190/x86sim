@@ -1,0 +1,4 @@
+database: mode=600
+wal: mode=600
+shm: mode=600
+second connection: open=0 query=0 value=7
