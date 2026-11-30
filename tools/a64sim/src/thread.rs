@@ -125,6 +125,8 @@ pub struct Threads {
     cpu_started: Option<u64>,
     callback_return: u64,
     once_active: HashMap<u64, usize>,
+    /// when the wait graph last got this process's thread snapshot (A64SIM_WAITGRAPH)
+    snapshot_at: Option<Instant>,
 }
 
 impl Threads {
@@ -190,6 +192,25 @@ pub fn describe_fault(h: &Host) {
     }
 }
 
+/// A64SIM_WAITGRAPH: the status, nesting and saved PC / LR of every live thread, at most once a second while running
+/// and every 100 ms before the process sleeps (so its last state is what the next report shows).
+fn publish_threads(h: &mut Host, sleeping: bool) {
+    if crate::kernel::WAITGRAPH.is_none() { return; }
+    let now = Instant::now();
+    let every = std::time::Duration::from_millis(if sleeping { 100 } else { 1000 });
+    if h.sys.th.snapshot_at.is_some_and(|at| now.duration_since(at) < every) { return; }
+    h.sys.th.snapshot_at = Some(now);
+    let live = h.mem.bytes(STATE, STATE_SIZE).to_vec();
+    let th = &h.sys.th;
+    let threads = th.list.iter().enumerate().filter(|(_, t)| t.status != Status::Done).map(|(i, t)| {
+        let state = if i == th.cur { &live } else { &t.state };
+        let reg = |off: u64| u64::from_le_bytes(state[off as usize..off as usize + 8].try_into().unwrap());
+        (i, format!("{:?} loops={} callbacks={} worker={} pc={:#x} lr={:#x} sp={:#x}{}", t.status, t.loops,
+            t.callbacks.len(), t.worker, reg(K_PC), reg(30 * 8), reg(K_SP), if i == th.cur { " (current)" } else { "" }))
+    }).collect();
+    crate::kernel::note_threads(h.sys.task, threads);
+}
+
 // ---- switching -----------------------------------------------------------------------------------------------------
 
 /// makes thread `to` the running one: the state block and the per-thread fields of Sys follow it
@@ -247,6 +268,8 @@ pub fn schedule(h: &mut Host, owner: usize) -> Result<()> {
             }
         }
         let n = th.list.len();
+        publish_threads(h, false);
+        let th = &mut h.sys.th;
         let eligible = |i: usize, t: &Thread| t.status == Status::Runnable && (i == owner || t.loops == 0);
         let start = th.cur;
         let pick = (1..=n).map(|k| (start + k) % n).find(|&i| eligible(i, &th.list[i]));
@@ -264,6 +287,7 @@ pub fn schedule(h: &mut Host, owner: usize) -> Result<()> {
             .min();
         match earliest {
             Some(d) => {
+                publish_threads(h, true);
                 if h.sys.bell.wait(Some(d)) {
                     wake(h, Wait::Mach, usize::MAX);
                 }
@@ -278,6 +302,7 @@ pub fn schedule(h: &mut Host, owner: usize) -> Result<()> {
             // workqueue threads would, parked in the kernel
             None if crate::kernel::processes() > 1 || th.list.iter().all(|t| t.status == Status::Done)
                 || th.list.iter().any(|t| t.status == Status::Blocked(Wait::Signal, None)) => {
+                publish_threads(h, true);
                 if h.sys.bell.wait(None) {
                     wake(h, Wait::Mach, usize::MAX);
                 }

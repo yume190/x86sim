@@ -126,6 +126,8 @@ pub struct Host {
     funcs: Vec<Option<TypedFunc<(), ()>>>,
     batches: Vec<Arc<xcache::Batch>>, // keeps reusable metadata alive as long as this process's instances
     known: HashMap<u64, u32>,
+    /// filled slots of the guest-visible block hash (HASH); see hash_insert
+    hash_used: u32,
     pub unsupported: HashMap<u64, String>,
     pub sys: Sys,
     pub stats: Stats,
@@ -137,7 +139,7 @@ pub struct Host {
 
 impl Host {
     pub fn new(mem: Mem, table: Option<Table>, sys: Sys, trace: bool) -> Host {
-        Host { mem, table, linker: None, funcs: vec![None], batches: Vec::new(), known: HashMap::new(), unsupported: HashMap::new(), sys,
+        Host { mem, table, linker: None, funcs: vec![None], batches: Vec::new(), known: HashMap::new(), hash_used: 0, unsupported: HashMap::new(), sys,
                stats: Stats::default(), trace, depth: 0, stack_top: 0, profile: Profile::new() }
     }
     pub fn x(&self, i: usize) -> u64 {
@@ -170,12 +172,21 @@ impl Host {
     pub fn stack_arg(&self, k: usize) -> u64 {
         self.mem.r64(self.sp() + 8 * k as u64)
     }
-    fn hash_insert(&self, pc: u64, idx: u32) {
+    /// Translated code finds indirect-branch targets here by linear probing until the pc or an empty slot (a miss
+    /// exits to block_at, which looks in `known`). A full table would never end a probe for a new pc, here or in the
+    /// guest's lookup: past 3/4 load, blocks go only into `known` (SpringBoard passes 2^20 blocks).
+    fn hash_insert(&mut self, pc: u64, idx: u32) {
         let mut s = ((pc >> 2).wrapping_mul(HASH_MUL)) >> (64 - HASH_BITS);
         loop {
             let e = HASH + 16 * s;
             let k = self.mem.r64(e);
-            if k == 0 || k == pc {
+            if k == pc {
+                self.mem.w32(e + 8, idx);
+                return;
+            }
+            if k == 0 {
+                if self.hash_used >= (1 << HASH_BITS) / 4 * 3 { return; }
+                self.hash_used += 1;
                 self.mem.w32(e + 8, idx);
                 self.mem.w64(e, pc);
                 return;

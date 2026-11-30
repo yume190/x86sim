@@ -182,6 +182,8 @@ struct LastSend {
 struct WaitGraph {
     waits: std::collections::BTreeMap<(Task, usize), BlockedThread>,
     sends: HashMap<(Task, usize), LastSend>,
+    /// each process's latest thread snapshot (thread.rs publishes it from its scheduler): when, and per thread
+    threads: HashMap<Task, (Instant, Vec<(usize, String)>)>,
 }
 
 static WAIT_STATE: LazyLock<Mutex<WaitGraph>> = LazyLock::new(Default::default);
@@ -235,11 +237,19 @@ pub(crate) fn note_thread_exit(t: Task, thread: usize) {
     graph.sends.remove(&(t, thread));
 }
 
+/// The scheduler's view of a process's threads, so the printer can name threads that are not blocked (runnable but
+/// never picked, or waiting where no note_blocked is recorded).
+pub(crate) fn note_threads(t: Task, threads: Vec<(usize, String)>) {
+    if WAITGRAPH.is_none() { return; }
+    WAIT_STATE.lock().unwrap().threads.insert(t, (Instant::now(), threads));
+}
+
 fn forget_task_waits(t: Task) {
     if WAITGRAPH.is_none() { return; }
     let mut graph = WAIT_STATE.lock().unwrap();
     graph.waits.retain(|(task, _), _| *task != t);
     graph.sends.retain(|(task, _), _| *task != t);
+    graph.threads.remove(&t);
 }
 
 /// Starts the printer when A64SIM_WAITGRAPH is set. Formatting occurs on transitions and here, never per slice.
@@ -247,10 +257,10 @@ pub fn start_waitgraph() {
     let Some(secs) = *WAITGRAPH else { return };
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(secs.max(1)));
-        let waits: Vec<_> = {
+        let (waits, unblocked): (Vec<_>, Vec<_>) = {
             let graph = WAIT_STATE.lock().unwrap();
             let now = Instant::now();
-            graph.waits.iter().map(|(&(t, th), wait)| {
+            let waits = graph.waits.iter().map(|(&(t, th), wait)| {
                 let mut description = wait.description.clone();
                 match wait.deadline {
                     Some(d) => description += &format!("; deadline={d:?} remaining_ms={}", d.saturating_duration_since(now).as_millis()),
@@ -261,12 +271,25 @@ pub fn start_waitgraph() {
                     description += &format!("; {kind}: id={:#x} reply_port={:#x} {}", sent.msg_id, sent.reply_port, sent.description);
                 }
                 (t, th, description)
-            }).collect()
+            }).collect();
+            let blocked = &graph.waits;
+            let unblocked = graph.threads.iter().flat_map(|(&t, (at, threads))| {
+                let age = now.duration_since(*at).as_millis();
+                threads.iter().filter(move |(th, _)| !blocked.contains_key(&(t, *th)))
+                    .map(move |(th, s)| (t, *th, format!("{s}; snapshot {age} ms ago")))
+            }).collect();
+            (waits, unblocked)
         };
         let names: HashMap<Task, String> = procs(|ps| ps.iter().map(|(t, p)| (*t, p.path.rsplit('/').next().unwrap_or("").to_string())).collect());
         eprintln!("a64sim: ---- wait graph ({} blocked threads)", waits.len());
         for (t, th, w) in waits {
             eprintln!("a64sim:   pid {t} {} thread {th}: {w}", names.get(&t).map_or("?", |s| s.as_str()));
+        }
+        for (t, th, s) in unblocked {
+            let name = names.get(&t).map_or("?", |s| s.as_str());
+            if IPC_COUNTS.as_ref().is_none_or(|selected| selected.iter().any(|n| n == name)) {
+                eprintln!("a64sim:   pid {t} {name} thread {th} (not blocked): {s}");
+            }
         }
         for line in mach(0).queued_report() {
             eprintln!("a64sim:   queued: {line}");
