@@ -738,6 +738,15 @@ struct Emitter {
             c.set(result(i));
             return true;
         }
+        if (sz == 0) {
+            static const std::pair<const char *, uint32_t> half[] = {
+                {"FPAdd", 12}, {"FPSub", 13}, {"FPMul", 14}, {"FPDiv", 15},
+                {"FPMin", 17}, {"FPMax", 18}, {"FPMinNumeric", 19}, {"FPMaxNumeric", 20},
+                {"FPMulX", 21}, {"FPEqual", 11}, {"FPGreater", 22}, {"FPGreaterEqual", 23}};
+            for (const auto &[name, kind] : half)
+                if (base(name)) { fhost(i, kind, 0, 0, 0, 2); return true; }
+            if (base("FPSqrt")) { fhost(i, 16, 0, 0, 0, 1); return true; }
+        }
         static const std::pair<const char *, std::array<uint8_t, 2>> bin[] = {
             {"FPAdd", {0x92, 0xa0}}, {"FPSub", {0x93, 0xa1}}, {"FPMul", {0x94, 0xa2}}, {"FPDiv", {0x95, 0xa3}},
             {"FPMin", {0x96, 0xa4}}, {"FPMax", {0x97, 0xa5}}};
@@ -793,6 +802,10 @@ struct Emitter {
     // FCMP: N Z C V = 0110 equal, 1000 less, 0010 greater, 0011 unordered; conversions between FP widths and integers
     bool FpConvert(IR::Inst *i, const std::string &n) {
         auto A = [&](size_t k) { return i->GetArg(k); };
+        if (n == "FPCompare16") {
+            fhost(i, 24, 0, 1, uint32_t(A(2).GetU1()) << 15, 2);
+            return true;
+        }
         if (n == "FPCompare32" || n == "FPCompare64") {
             const bool d = n.back() == '4';
             const uint32_t a = local(d ? F64 : F32), b = local(d ? F64 : F32);
@@ -840,6 +853,11 @@ struct Emitter {
             const int bits = std::stoi(n.substr(8, to_at - 8));
             const bool d = n.compare(to_at + 2, std::string::npos, "Double") == 0;
             const unsigned fb = A(1).GetU8(), rm = A(2).GetU8();
+            if (n.compare(to_at + 2, std::string::npos, "Half") == 0) {
+                fhost(i, 25, bits == 16 ? 0 : bits == 32 ? 1 : 2, 0,
+                      A(2).GetU8() << 12 | uint32_t(uns) << 15 | A(1).GetU8() << 16, 1);
+                return true;
+            }
             if (rm != 0) throw std::runtime_error(n + " (rounding mode other than to nearest)");
             push(A(0));
             if (bits == 16 && !uns) c.op(op::i32_extend16_s);

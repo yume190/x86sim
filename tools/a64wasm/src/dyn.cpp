@@ -16,6 +16,7 @@
 #include "dynarmic/common/fp/fpsr.h"
 #include "dynarmic/common/fp/op.h"
 #include "dynarmic/common/fp/op/FPCompare.h"
+#include "dynarmic/common/fp/op/FPHalf.h"
 #include "dynarmic/common/math_util.h"
 #include "dynarmic/ir/basic_block.h"
 #include "translate.h"
@@ -132,7 +133,8 @@ extern "C" uint64_t a64wasm_fp(uint32_t op, uint64_t a, uint64_t b, uint64_t c, 
     const FP::FPCR fpcr{fpcr_bits};
     FP::FPSR fpsr{0};
     const unsigned kind = op & 0xff, from = (op >> 8) & 3, to = (op >> 10) & 3, fbits = (op >> 16) & 0x7f;
-    const auto rounding = static_cast<FP::RoundingMode>((op >> 12) & 7);
+    const auto encoded_rounding = static_cast<FP::RoundingMode>((op >> 12) & 7);
+    const auto rounding = encoded_rounding == FP::RoundingMode::Current ? fpcr.RMode() : encoded_rounding;
     const bool flag = op >> 15 & 1;
     // the operation on one FP width (u16 / u32 / u64)
     auto sized = [&](auto f) -> uint64_t {
@@ -164,7 +166,24 @@ extern "C" uint64_t a64wasm_fp(uint32_t op, uint64_t a, uint64_t b, uint64_t c, 
         else if (from == 2 && to == 0) r = FP::FPConvert<uint16_t, uint64_t>(a, fpcr, rounding, fpsr);
         else if (from == 2 && to == 1) r = FP::FPConvert<uint32_t, uint64_t>(a, fpcr, rounding, fpsr);
         break;
-    case A64WASM_FP_CMPEQ: r = sized([&](auto t) -> uint64_t { using T = decltype(t); return FP::FPCompareEQ<T>(T(a), T(b), fpcr, fpsr) ? ~0ull : 0; }); break;
+    case A64WASM_FP_ADD: r = FP::FPAdd16(u16(a), u16(b), fpcr, fpsr); break;
+    case A64WASM_FP_SUB: r = FP::FPSub16(u16(a), u16(b), fpcr, fpsr); break;
+    case A64WASM_FP_MUL: r = FP::FPMul16(u16(a), u16(b), fpcr, fpsr); break;
+    case A64WASM_FP_DIV: r = FP::FPDiv16(u16(a), u16(b), fpcr, fpsr); break;
+    case A64WASM_FP_SQRT: r = FP::FPSqrt16(u16(a), fpcr, fpsr); break;
+    case A64WASM_FP_MIN: r = FP::FPMin16(u16(a), u16(b), fpcr, fpsr); break;
+    case A64WASM_FP_MAX: r = FP::FPMax16(u16(a), u16(b), fpcr, fpsr); break;
+    case A64WASM_FP_MINNUM: r = FP::FPMinNumeric16(u16(a), u16(b), fpcr, fpsr); break;
+    case A64WASM_FP_MAXNUM: r = FP::FPMaxNumeric16(u16(a), u16(b), fpcr, fpsr); break;
+    case A64WASM_FP_MULX: r = FP::FPMulX16(u16(a), u16(b), fpcr, fpsr); break;
+    case A64WASM_FP_CMPGT: r = FP::FPGreater16(u16(a), u16(b), fpcr, fpsr); break;
+    case A64WASM_FP_CMPGE: r = FP::FPGreaterEqual16(u16(a), u16(b), fpcr, fpsr); break;
+    case A64WASM_FP_COMPARE: r = FP::FPCompare16(u16(a), u16(b), flag, fpcr, fpsr); break;
+    case A64WASM_FP_FROMFIXED: r = FP::FPFixedToHalf(a, 16u << from, flag, fbits, rounding, fpcr, fpsr); break;
+    case A64WASM_FP_CMPEQ:
+        if (from == 0) r = FP::FPEqual16(u16(a), u16(b), fpcr, fpsr);
+        else r = sized([&](auto t) -> uint64_t { using T = decltype(t); return FP::FPCompareEQ<T>(T(a), T(b), fpcr, fpsr) ? ~0ull : 0; });
+        break;
     }
     *fpsr_out |= fpsr.Value();
     return r;

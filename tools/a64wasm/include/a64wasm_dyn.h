@@ -44,7 +44,10 @@ void a64wasm_vop(int op, const uint8_t a[16], const uint8_t b[16], uint8_t out[1
  * 16-22 fbits. a, b, c: operands (bit patterns, zero-extended). CMPEQ gives all ones if equal, else 0. */
 enum {
     A64WASM_FP_MULADD = 1, A64WASM_FP_MULSUB, A64WASM_FP_RECPE, A64WASM_FP_RSQRTE, A64WASM_FP_RECPS, A64WASM_FP_RSQRTS,
-    A64WASM_FP_RECPX, A64WASM_FP_ROUNDINT, A64WASM_FP_CONVERT, A64WASM_FP_TOFIXED, A64WASM_FP_CMPEQ
+    A64WASM_FP_RECPX, A64WASM_FP_ROUNDINT, A64WASM_FP_CONVERT, A64WASM_FP_TOFIXED, A64WASM_FP_CMPEQ,
+    A64WASM_FP_ADD, A64WASM_FP_SUB, A64WASM_FP_MUL, A64WASM_FP_DIV, A64WASM_FP_SQRT,
+    A64WASM_FP_MIN, A64WASM_FP_MAX, A64WASM_FP_MINNUM, A64WASM_FP_MAXNUM, A64WASM_FP_MULX,
+    A64WASM_FP_CMPGT, A64WASM_FP_CMPGE, A64WASM_FP_COMPARE, A64WASM_FP_FROMFIXED
 };
 uint64_t a64wasm_fp(uint32_t op, uint64_t a, uint64_t b, uint64_t c, uint32_t fpcr, uint32_t *fpsr);
 /* a64.fpv(op, a, b, c) -> v128: a64.fp on every lane of the operand size (CONVERT: the lower 4 lanes, half <-> single,

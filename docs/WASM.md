@@ -450,14 +450,14 @@ stdout/stderr, which launchd points at /dev/null; with `OS_ACTIVITY_DT_MODE`, os
 
 **Boot status [measured, 2026-11-30, standard 33 jobs, fresh device].** backboardd presents the Apple logo through
 SimFramebuffer (1206x2622); SpringBoard receives a valid 7-byte display-state memory entry, passes LaunchServices
-initialization and starts `WidgetRenderer_Default.app`. The latest verification still shows the Apple logo:
-SpringBoard stops on unsupported instruction `0x2eca2580` in RenderBox at `0x1e8f554d8`. FP16 translator support
-is under Native/guest comparison, not yet verified for that original instruction. Separately, QuartzCore's
+initialization and starts `WidgetRenderer_Default.app`. The last completed boot still shows the Apple logo:
+SpringBoard stops on unsupported instruction `0x2eca2580` in RenderBox at `0x1e8f554d8`. The FP16 patch now
+matches all 3344 Native oracle rows, including that encoding and FPCR rounding/FZ16/DN settings. QuartzCore's
 `mach_vm_region` BASIC_INFO_64 query previously always failed; the region-map patch matches Native for its
 147456-byte allocation at offset 32. `vmregions` matches Native across all 17 output lines; malloc's allocator-
 chosen user tag is not fixed by the test, while explicitly tagged mappings still check their tags. The complete
-suite passed 74 checks with the VM patch. FP16 support remains under verification; the combined changes have not
-been verified in an integrated boot.
+suite passed 76 checks with the final VM/FP16 runner, including the 3344-row FP16 recording. The integrated boot is
+still in progress using the earlier checkpoint that passed the 496-row RenderBox subset.
 
 Build and run (macOS arm64). The runtime is the one `runtime-fetch.py` downloads, as in x86Sim (no Mac, no Apple
 ID; needs `ipsw` and 7-Zip). The suite passes on it (42/42, iOS 27.2 24B8117); with 26 checks it passed the same on

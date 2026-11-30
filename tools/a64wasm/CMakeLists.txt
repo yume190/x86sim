@@ -87,6 +87,10 @@ add_executable(a64opcover tests/opcover.cpp)
 target_link_libraries(a64opcover PRIVATE a64wasm_core)
 target_compile_options(a64opcover PRIVATE -Wall)
 
+# Read-only coverage census of all executable image sections in a dyld simulator shared cache.
+add_executable(a64decode-sweep src/decoder_sweep.cpp)
+target_link_libraries(a64decode-sweep PRIVATE a64wasm_core)
+
 # x86Sim's cold-block A64 interpreter (dynarmic fork backend/x64/a64_interp.cpp, unchanged) run natively: the
 # "existing emulation" baseline. The same file built for wasm32-wasi is interp/build-wasm.sh.
 add_executable(a64interp interp/native_main.cpp interp/interp_glue.cpp src/macho.cpp

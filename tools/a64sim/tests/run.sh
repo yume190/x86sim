@@ -38,6 +38,7 @@
 #   sqlitemodes SQLite WAL database files (db / -wal / -shm modes) and a second reader
 #   callbackwait callbacks run from hosted functions (once, TSD destructors) can block until another thread posts
 #   vmregions VM region boundaries, protections, tags, holes and stack/guard queries
+#   fp16ops half-precision arithmetic, conversions and FPCR/FPSR semantics, including the RenderBox FCMGT encoding
 # Expected output: tests/expected/*, recorded by running the same binaries natively on an arm64 Mac; there this
 # script re-runs them natively too and checks the recording (with the device variables Foundation needs natively).
 # usage: run.sh <iOS simulator RuntimeRoot> [out dir (default target/tests)]
@@ -61,7 +62,7 @@ native=0
 mkdir -p "$OUT/device"
 # simfb loads x86Sim's arm64 SimFramebuffer.framework (bash build/mac-build-arm64-shims.sh simfb); skipped without it
 FW=$(cd "$HERE/../../.." && pwd)/host/simfb/arm64/SimFramebuffer.framework/SimFramebuffer
-tests="hello neonfp threads mach spawn portsreg io launchops cgdraw vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry blockloops filemodes sqlitemodes callbackwait vmregions"
+tests="hello neonfp threads mach spawn portsreg io launchops cgdraw vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry blockloops filemodes sqlitemodes callbackwait vmregions fp16ops"
 [ -f "$FW" ] && tests="$tests simfb" || echo "skip simfb (no $FW)"
 for t in $tests; do
     args=""; [ "$t" = hello ] && args="a b"

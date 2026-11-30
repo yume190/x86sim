@@ -8,12 +8,13 @@ fn main() {
     let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let repo = here.join("../..").canonicalize().unwrap();
     let src = repo.join("tools/a64wasm");
+    let dynarmic = std::env::var_os("DYNARMIC_SRC").map(PathBuf::from)
+        .unwrap_or_else(|| repo.join("external/dynarmic"));
+    let dynarmic = dynarmic.canonicalize().expect("DYNARMIC_SRC directory");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("a64wasm-build");
     let mut cfg = Command::new("cmake");
     cfg.arg("-S").arg(&src).arg("-B").arg(&out).arg("-G").arg("Ninja").arg("-DCMAKE_BUILD_TYPE=Release");
-    if let Ok(d) = std::env::var("DYNARMIC_SRC") {
-        cfg.arg(format!("-DDYNARMIC_SRC={d}"));
-    }
+    cfg.arg(format!("-DDYNARMIC_SRC={}", dynarmic.display()));
     let boost = std::env::var("BOOST_INCLUDE").ok().or_else(|| {
         let b = repo.join("third_party/boost_1_86_0");
         b.join("boost/variant.hpp").exists().then(|| b.display().to_string())
@@ -40,6 +41,18 @@ fn main() {
     println!("cargo:rustc-env=A64WASM_BUILD_ID={id:016x}");
     for d in ["src", "include", "CMakeLists.txt"] {
         println!("cargo:rerun-if-changed={}", src.join(d).display());
+    }
+    // These are the frontend/IR/reference-helper inputs linked above; native backend
+    // sources and generated build output do not participate in a64sim's translator.
+    for input in [
+        "src/dynarmic/frontend/A64", "src/dynarmic/frontend/decoder",
+        "src/dynarmic/frontend/imm.cpp", "src/dynarmic/frontend/imm.h",
+        "src/dynarmic/frontend/A32/a32_types.cpp", "src/dynarmic/frontend/A32/a32_types.h",
+        "src/dynarmic/ir", "src/dynarmic/common",
+        "externals/mcl/include", "externals/mcl/src/assert.cpp", "externals/fmt/include",
+        "src/dynarmic/CMakeLists.txt", "CMakeLists.txt",
+    ] {
+        println!("cargo:rerun-if-changed={}", dynarmic.join(input).display());
     }
     println!("cargo:rerun-if-env-changed=DYNARMIC_SRC");
     println!("cargo:rerun-if-env-changed=BOOST_INCLUDE");
