@@ -358,6 +358,9 @@ fn run_image(s: &mut Start) -> Result<i32> {
     let slide = dyld_base.wrapping_sub(dyld_img.lo());
     let dyld_mh = crate::map_image(mem, &dyld_path, &dyld_img, slide);
     let dyld_entry = dyld_img.unixthread_pc.ok_or_else(|| format_err!("dyld_sim has no LC_UNIXTHREAD"))?.wrapping_add(slide);
+    if std::env::var_os("A64SIM_PROFILE").is_some() {
+        eprintln!("a64sim: profile_image task={} path={} mh={dyld_mh:#x} entry={dyld_entry:#x}", s.task, dyld_path);
+    }
 
     // ---- KernelArgs as dyld_sim expects them: mainExecutable, argc, argv..., 0, envp..., 0, apple..., 0
     let argv = &s.argv;
