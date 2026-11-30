@@ -1431,7 +1431,7 @@ fn h_vm_map(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let mem = h(c).mem;
     let a = if flags & 1 != 0 {
         let mask = mask | (crate::mem::PAGE - 1);
-        let a = c.data_mut().sys.arena.alloc(mem, len + mask);
+        let a = c.data_mut().sys.arena.alloc(mem, len + (mask & !(crate::mem::PAGE - 1)));
         (a + mask) & !mask
     } else { mem.r64(pa) };
     if a % crate::mem::PAGE != 0 || a.checked_add(len).is_none_or(|end| end > crate::mem::WINDOW_HI) {
