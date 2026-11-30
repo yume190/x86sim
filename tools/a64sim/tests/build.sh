@@ -31,6 +31,7 @@
 #   wlstale workloop knote changes against a stale dq_state: ESTALE, IGNORE_ESTALE, the state copied out (kq.rs)
 #   signalwait sigsuspend parks only its thread (dispatch_main's loop): siblings run, the child is killed (io.rs)
 #   wlwaiters two sync waiters on one workloop, different knotes: a wake releases only its own waiter (kq.rs)
+#   mementry memory entries across processes: USE_DATA_ADDR / 4K_DATA_ADDR offsets, MAP_MEM_ONLY, cache modes (sys.rs)
 # Linux: SDK_IOS from build/linux-env.sh (sdks/iPhoneSimulator.sdk); macOS: xcrun's SDK. No pointer authentication
 # (the translator has no PAC instructions). usage: build.sh <out dir>
 set -eu
@@ -77,6 +78,7 @@ rm -f "$OUT/neonfp_cases.o"
 "$CC" $CFLAGS -O1 "$HERE/wlstale.c" -o "$OUT/wlstale"
 "$CC" $CFLAGS -O1 "$HERE/signalwait.c" -o "$OUT/signalwait"
 "$CC" $CFLAGS -O1 -fblocks "$HERE/wlwaiters.c" -o "$OUT/wlwaiters"
-for t in hello neonfp threads mach spawn portsreg io launchops cgdraw simfb vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters; do
+"$CC" $CFLAGS -O1 "$HERE/mementry.c" -o "$OUT/mementry"
+for t in hello neonfp threads mach spawn portsreg io launchops cgdraw simfb vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry; do
     codesign -s - -f "$OUT/$t" 2>/dev/null || true  # ad-hoc signature: only needed to run it natively on a Mac
 done

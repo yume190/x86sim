@@ -1,0 +1,101 @@
+base entry: kr=0 size=16384 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map 4k: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+legacy-unaligned entry: kr=0 size=16384 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map 4k: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+data-aligned entry: kr=0 size=16384 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map 4k: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+data-unaligned entry: kr=0 size=16367 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=17 bytes=18/24 shared_at=23 mutual=1
+  map 4k: kr=4
+data-cross-page entry: kr=0 size=16385 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=16383 bytes=149/155 shared_at=16389 mutual=1
+  map 4k: kr=4
+data-share entry: kr=0 size=16367 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=17 bytes=18/24 shared_at=23 mutual=1
+  map 4k: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+data-share-cross-page entry: kr=0 size=16385 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=16383 bytes=149/155 shared_at=16389 mutual=1
+  map 4k: kr=0 offset=12288 bytes=65/71 shared_at=12294 mutual=1
+display-state entry: kr=0 size=16384 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map 4k: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+4k-unaligned entry: kr=0 size=12288 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=4096 bytes=86/92 shared_at=4102 mutual=1
+  map 4k: kr=0 offset=4096 bytes=86/92 shared_at=4102 mutual=1
+4k-data entry: kr=0 size=12288 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=4096 bytes=86/92 shared_at=4102 mutual=1
+  map 4k: kr=0 offset=4096 bytes=86/92 shared_at=4102 mutual=1
+parent-data entry: kr=0 size=16362 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=22 bytes=23/29 shared_at=28 mutual=1
+  map 4k: kr=4
+parent-base entry: kr=0 size=16384 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map 4k: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+parent-4k entry: kr=0 size=12288 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=4096 bytes=86/92 shared_at=4102 mutual=1
+  map 4k: kr=0 offset=4096 bytes=86/92 shared_at=4102 mutual=1
+only entry: kr=4 size=7 port=0
+only-copyback entry: kr=4 size=7 port=0
+copyback entry: kr=0 size=16367 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=17 bytes=18/24 shared_at=23 mutual=1
+  map 4k: kr=4
+io entry: kr=0 size=16367 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=17 bytes=18/24 shared_at=23 mutual=1
+  map 4k: kr=4
+wthru entry: kr=0 size=16367 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=17 bytes=18/24 shared_at=23 mutual=1
+  map 4k: kr=4
+wcomb entry: kr=0 size=16367 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=17 bytes=18/24 shared_at=23 mutual=1
+  map 4k: kr=4
+innerwback entry: kr=0 size=16367 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=17 bytes=18/24 shared_at=23 mutual=1
+  map 4k: kr=4
+posted entry: kr=0 size=16367 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=17 bytes=18/24 shared_at=23 mutual=1
+  map 4k: kr=4
+realtime entry: kr=0 size=16367 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=17 bytes=18/24 shared_at=23 mutual=1
+  map 4k: kr=4
+reordered entry: kr=0 size=16367 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=17 bytes=18/24 shared_at=23 mutual=1
+  map 4k: kr=4
+combined entry: kr=0 size=16367 port=1
+  map base: kr=0 offset=0 bytes=1/7 shared_at=6 mutual=1
+  map data: kr=0 offset=17 bytes=18/24 shared_at=23 mutual=1
+  map 4k: kr=4
+only-parent: kr=0 size=7 port=0
+only-parent-data: kr=0 size=7 port=0
+only-with-data: kr=4 size=7 port=0
+only-with-4k: kr=4 size=7 port=0
+only-parent-share: kr=4 size=7 port=0
+only-parent-copyback: kr=0 size=7 port=0
+only-readonly-noop: kr=0 size=7 port=0
+only-readonly-copyback: kr=17 size=7 port=0
+only-readonly-cache-noop: kr=17 size=7 port=0
+only-readonly-cache-same: kr=0 size=7 port=0
+child: exited=1 code=0

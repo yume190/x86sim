@@ -32,6 +32,7 @@
 #   wlstale workloop changes with a stale dispatch queue state (ESTALE and NOTE_WL_IGNORE_ESTALE)
 #   signalwait sigsuspend waits without spinning (dispatch_main): sibling threads run, kill ends the process
 #   wlwaiters a workloop sync wake releases exactly the waiter of that knote
+#   mementry memory entries shared across processes (CoreAnimation's display-state shmem is a 7-byte unaligned one)
 # Expected output: tests/expected/*, recorded by running the same binaries natively on an arm64 Mac; there this
 # script re-runs them natively too and checks the recording (with the device variables Foundation needs natively).
 # usage: run.sh <iOS simulator RuntimeRoot> [out dir (default target/tests)]
@@ -55,7 +56,7 @@ native=0
 mkdir -p "$OUT/device"
 # simfb loads x86Sim's arm64 SimFramebuffer.framework (bash build/mac-build-arm64-shims.sh simfb); skipped without it
 FW=$(cd "$HERE/../../.." && pwd)/host/simfb/arm64/SimFramebuffer.framework/SimFramebuffer
-tests="hello neonfp threads mach spawn portsreg io launchops cgdraw vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters"
+tests="hello neonfp threads mach spawn portsreg io launchops cgdraw vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry"
 [ -f "$FW" ] && tests="$tests simfb" || echo "skip simfb (no $FW)"
 for t in $tests; do
     args=""; [ "$t" = hello ] && args="a b"

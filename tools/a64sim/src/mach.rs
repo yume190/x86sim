@@ -79,6 +79,14 @@ const NAME_BASE: u32 = 0x0100_0003;
 
 // Enable Mach message diagnostics independently of instruction/import tracing.
 static TRACE_MACH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("A64SIM_MACH_TRACE").is_some());
+static TRACE_DISPLAY_MIG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("A64SIM_DISPLAY_MIG_TRACE").is_some());
+
+/// CADisplayStateControl's display-id registration: preserve the wire data, including reply rights and audit trailer.
+fn trace_display_mig(task: u32, phase: &str, bytes: &[u8]) {
+    if bytes.len() >= 24 && matches!(rd32(bytes, 20), 40275 | 40375) {
+        eprintln!("a64sim: display_mig task={task} phase={phase} id={} bytes={:02x?}", rd32(bytes, 20), &bytes[..bytes.len().min(128)]);
+    }
+}
 
 type PortId = usize;
 
@@ -138,11 +146,23 @@ struct Port {
     /// mk_timer ports: Some(0) is disarmed; otherwise an absolute mach time in nanoseconds.
     timer: Option<u64>,
     /// A memory-entry right owns its backing fd until its last send right is released.
-    memory: Option<(OwnedFd, u64, u64)>,
+    memory: Option<(OwnedFd, MemoryEntry)>,
     /// A notification object retains the wake port supplied at registration.
     iokit_notification: Vec<Desc>,
     /// a fileport (fileport_makeport): the host file it stands for, a send right travelling in messages
     fileport: Option<OwnedFd>,
+}
+
+/// Metadata travels with the port, so transferred send rights describe the same shared-memory range.
+#[derive(Clone, Copy)]
+pub struct MemoryEntry {
+    pub offset: u64,
+    pub size: u64,
+    pub data_offset: u64,
+    /// XNU's entry-list flavor (MAP_MEM_VM_COPY or MAP_MEM_VM_SHARE), rather than a single VM object.
+    pub is_copy: bool,
+    pub protection: u32,
+    pub access: u8,
 }
 
 /// ports the host serves in place of a process
@@ -342,19 +362,28 @@ impl Mach {
         Some(self.copyout(right))
     }
     /// Takes ownership of the backing fd; the resulting send right can travel through ordinary IPC descriptors.
-    pub fn memory_entry_port(&mut self, fd: i32, offset: u64, size: u64) -> u32 {
+    pub fn memory_entry_port(&mut self, fd: i32, entry: MemoryEntry) -> u32 {
         let p = self.new_port();
-        self.ports[p].memory = Some((unsafe { OwnedFd::from_raw_fd(fd) }, offset, size));
+        self.ports[p].memory = Some((unsafe { OwnedFd::from_raw_fd(fd) }, entry));
         self.ports[p].sends = 1;
         self.copyout(Some((p, Right::Send)))
     }
     /// The caller owns the duplicate, so mappings remain safe after releasing the Mach lock.
-    pub fn memory_entry(&self, name: u32) -> Option<(i32, u64, u64)> {
+    pub fn memory_entry(&self, name: u32) -> Option<(OwnedFd, MemoryEntry)> {
         let entry = self.entry(name)?;
         if entry.send == 0 { return None; }
-        let (fd, offset, size) = self.ports[entry.port?].memory.as_ref()?;
+        let (fd, info) = self.ports[entry.port?].memory.as_ref()?;
         let copy = unsafe { libc::dup(fd.as_raw_fd()) };
-        (copy >= 0).then_some((copy, *offset, *size))
+        (copy >= 0).then(|| (unsafe { OwnedFd::from_raw_fd(copy) }, *info))
+    }
+    /// MAP_MEM_ONLY changes an object's cache access without creating another memory-entry right.
+    pub fn memory_entry_cache(&mut self, name: u32, access: u8) -> u64 {
+        let Some(e) = self.entry(name).filter(|e| e.send != 0) else { return 4; };
+        let Some((_, info)) = e.port.and_then(|p| self.ports[p].memory.as_mut()) else { return 4; };
+        if info.is_copy { return 4; }
+        if access != info.access && info.protection & 2 == 0 { return 17; }
+        if access != 0 { info.access = access; }
+        0
     }
     fn new_name(&mut self) -> u32 {
         loop {
@@ -1326,6 +1355,7 @@ pub fn h_mach_msg(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
         } else {
             strings
         };
+        if *TRACE_DISPLAY_MIG { trace_display_mig(task, "send", &bytes); }
         let r = send(&mut crate::kernel::mach(task), m, bytes);
         if trace {
             eprintln!("a64sim:    mach_msg pid {task} send to {dest:#x} {dest_state} id {id:#x} ({ssize} bytes) bits {bits:#x} reply {local:#x} {local_state}: {r:#x}{strings}");
@@ -1365,10 +1395,13 @@ pub fn h_mach_msg(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
         r
     };
     match r {
-        Rcv::Done(r, _, received_name) => {
+        Rcv::Done(r, size, received_name) => {
             if crate::kernel::WAITGRAPH.is_some() {
                 crate::kernel::note_done(key.0, key.1);
                 if r == 0 { crate::kernel::note_reply(key.0, key.1, received_name); }
+            }
+            if *TRACE_DISPLAY_MIG && r == 0 {
+                trace_display_mig(key.0, "receive", m.bytes(rbuf, (size as u64).min(rsize).min(128) as usize));
             }
             if c.data().trace {
                 eprintln!("a64sim:    mach_msg receive on {rname:#x}: {r:#x} id {:#x}", m.r32(rbuf + 20));
@@ -1432,6 +1465,9 @@ pub fn kevent_receive(h: &mut Host, name: u32, sfflags: u32, ext0: u64, ext1: u6
             }
             if r == 0 && crate::kernel::WAITGRAPH.is_some() {
                 crate::kernel::note_reply(h.sys.task, h.sys.th.cur, rname);
+            }
+            if *TRACE_DISPLAY_MIG && r == 0 {
+                trace_display_mig(h.sys.task, "kevent_receive", h.mem.bytes(addr, (size as u64).min(max).min(128) as usize));
             }
             let data = if r == MACH_RCV_TOO_LARGE && opts & MACH_RCV_LARGE_IDENTITY != 0 { rname as i64 } else { 0 };
             let mut e0 = ext0;

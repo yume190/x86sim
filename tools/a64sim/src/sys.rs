@@ -10,6 +10,7 @@
 use crate::mem::{Arena, Mem};
 use crate::vm::{call_guest, Host};
 use std::collections::{HashMap, HashSet};
+use std::os::fd::{AsRawFd, IntoRawFd};
 use wasmtime::{bail, Caller, Result};
 
 pub type Handler = fn(&mut Caller<'_, Host>, u32) -> Result<()>;
@@ -854,12 +855,14 @@ fn h_proc_pidinfo(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     Ok(())
 }
 
+/// A64SIM_CSOPS_TRACE=1 logs kernel-bound XML/DER queries; the simulator's XML section shim can stay in guest code.
 static CSOPS_TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
     std::env::var("A64SIM_CSOPS_TRACE").is_ok_and(|value| value != "0"));
 
 fn h_csops(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
+    if !*CSOPS_TRACE { return h_csops_query(c, i); }
     let op = x(c, 1) as u32;
-    if !*CSOPS_TRACE || !matches!(op, 7 | 16) { return h_csops_query(c, i); }
+    if !matches!(op, 7 | 16) { return h_csops_query(c, i); }
     let (task, requested_pid, size) = (c.data().sys.task, x(c, 0) as u32, x(c, 3));
     let pid = if requested_pid == 0 { task } else { requested_pid };
     let audit = if c.data().sys.thunks[i as usize].name.contains("audittoken") && x(c, 4) != 0 {
@@ -1225,46 +1228,83 @@ fn h_vm_read(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
     Ok(())
 }
 
-/// Creating an entry for ordinary guest VM converts that source mapping to shared backing, preserving its data.
-/// Later entries for the same range reuse the backing, so all existing aliases continue to observe writes.
+/// Named entries retain the page-rounded range and, with MAP_MEM_*_DATA_ADDR, its byte/4K data offset.
+/// WIMG cache modes are retained as metadata; WebAssembly memory has no separate hardware cache modes.
 fn h_memory_entry(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let (sizep, source, permission, out, parent) = (x(c, 1), x(c, 2), x(c, 3) as u32, x(c, 4), x(c, 5) as u32);
-    // libxpc combines VM_PROT_IS_MASK (0x40) with MAP_MEM_VM_COPY when exporting large xpc_data.
-    if sizep == 0 || out == 0 || permission & !(7 | 0x40 | 0x020000 | 0x040000 | 0x080000 | 0x200000 | 0x400000) != 0 {
+    // VM_PROT_ALL / VM_PROT_IS_MASK, MAP_MEM_FLAGS_USER, then GET_MAP_MEM's high-byte cache mode.
+    if sizep == 0 || out == 0 || permission & !(7 | 0x40 | 0x00ff_e000 | 0xff00_0000) != 0 {
         ret(c, 4); return Ok(());
     }
     let mem = c.data().mem;
     let requested = mem.r64(sizep);
+    let data_flags = permission & 0x900000;
+    if permission & 0x010000 != 0 {
+        // MAP_MEM_ONLY requires an existing VM-object entry and leaves *size unchanged.
+        if data_flags != 0 || source.checked_add(requested).is_none() {
+            ret(c, 4); return Ok(());
+        }
+        let kr = crate::kernel::mach(c.data().sys.task).memory_entry_cache(parent, (permission >> 24) as u8);
+        if kr == 0 { mem.w32(out, 0); }
+        ret(c, kr);
+        return Ok(());
+    }
+    if permission & 0x020000 != 0 && data_flags != 0 {
+        // MAP_MEM_NAMED_CREATE creates an object, rather than preserving bytes at a supplied address.
+        ret(c, 4); return Ok(());
+    }
+    let parent_backing = if parent == 0 { None } else {
+        let backing = crate::kernel::mach(c.data().sys.task).memory_entry(parent);
+        let Some((fd, info)) = backing else { ret(c, 4); return Ok(()); };
+        if info.is_copy { ret(c, 4); return Ok(()); }
+        Some((fd, info))
+    };
+    let use_parent = parent_backing.is_some() && permission & (0x020000 | 0x080000 | 0x200000 | 0x400000) == 0;
+    let source = if use_parent && data_flags != 0 {
+        let Some(source) = source.checked_add(parent_backing.as_ref().unwrap().1.data_offset) else {
+            ret(c, 4); return Ok(());
+        };
+        source
+    } else { source };
     let base = source & !(crate::mem::PAGE - 1);
     let Some(size) = requested.checked_add(source - base).and_then(|s| s.checked_add(crate::mem::PAGE - 1))
         .map(|s| s & !(crate::mem::PAGE - 1)).filter(|&s| s > 0 && s <= crate::mem::WINDOW_HI) else {
         ret(c, 4); return Ok(());
     };
-    let (fd, offset) = if parent != 0 {
-        let backing = crate::kernel::mach(c.data().sys.task).memory_entry(parent);
-        let Some((fd, offset, parent_size)) = backing else { ret(c, 4); return Ok(()); };
-        if source != base || source.checked_add(size).is_none_or(|end| end > parent_size) {
-            unsafe { libc::close(fd); }
+    let data_offset = if permission & 0x800000 != 0 { (source - base) & !0xfff }
+        else if data_flags != 0 { source - base } else { 0 };
+    let mut protection = permission & 7;
+    let (fd, offset) = if use_parent {
+        let (fd, info) = parent_backing.unwrap();
+        if base.checked_add(size).is_none_or(|end| end > info.size) {
             ret(c, 4); return Ok(());
         }
-        (fd, offset + source)
-    } else if permission & 0x020000 != 0 {
-        match vm_backing(size) { Ok(fd) => (fd, 0), Err(_) => { ret(c, 3); return Ok(()); } }
+        if permission & 0x40 != 0 { protection &= info.protection; }
+        if protection & !info.protection != 0 { ret(c, 2); return Ok(()); }
+        let Some(offset) = info.offset.checked_add(base) else { ret(c, 4); return Ok(()); };
+        (fd.into_raw_fd(), offset)
     } else {
-        if crate::kernel::mach(c.data().sys.task).task_for_name(x(c, 0) as u32) != Some(c.data().sys.task)
-            || base.checked_add(size).is_none_or(|end| end > crate::mem::WINDOW_HI) {
-            ret(c, 4); return Ok(());
-        }
-        if permission & 0x200000 == 0 {
-            match shared_pages(c, base, size) { Ok(b) => b, Err(kr) => { ret(c, kr); return Ok(()); } }
+        drop(parent_backing);
+        if permission & 0x020000 != 0 {
+            match vm_backing(size) { Ok(fd) => (fd, 0), Err(_) => { ret(c, 3); return Ok(()); } }
         } else {
-            // MAP_MEM_VM_COPY: a snapshot; the guest pages keep their own memory
-            match snapshot_pages(mem, base, size) { Ok(fd) => (fd, 0), Err(kr) => { ret(c, kr); return Ok(()); } }
+            if crate::kernel::mach(c.data().sys.task).task_for_name(x(c, 0) as u32) != Some(c.data().sys.task)
+                || base.checked_add(size).is_none_or(|end| end > crate::mem::WINDOW_HI) {
+                ret(c, 4); return Ok(());
+            }
+            if permission & 0x200000 == 0 {
+                match shared_pages(c, base, size) { Ok(b) => b, Err(kr) => { ret(c, kr); return Ok(()); } }
+            } else {
+                // MAP_MEM_VM_COPY: a snapshot; the guest pages keep their own memory.
+                match snapshot_pages(mem, base, size) { Ok(fd) => (fd, 0), Err(kr) => { ret(c, kr); return Ok(()); } }
+            }
         }
     };
-    let port = crate::kernel::mach(c.data().sys.task).memory_entry_port(fd, offset, size);
+    let info = crate::mach::MemoryEntry { offset, size, data_offset, protection, access: (permission >> 24) as u8,
+        is_copy: permission & 0x020000 == 0 && permission & 0x600000 != 0 };
+    let port = crate::kernel::mach(c.data().sys.task).memory_entry_port(fd, info);
     mem.w32(out, port);
-    mem.w64(sizep, size);
+    mem.w64(sizep, size - data_offset);
     ret(c, 0);
     Ok(())
 }
@@ -1357,52 +1397,75 @@ fn h_vm_remap(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     Ok(())
 }
 
-/// mach_vm_map(task, *addr, size, mask, flags, object, offset, copy, cur, max, inherit).
+/// mach_vm_map maps a named entry's pages and optionally returns its preserved byte/4K data address.
 fn h_vm_map(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let (pa, size, mask, flags, object, offset, copy) = (x(c, 1), x(c, 2), x(c, 3), x(c, 4), x(c, 5), x(c, 6), x(c, 7) != 0);
     if pa == 0 || size == 0 || size > crate::mem::WINDOW_HI || mask >= crate::mem::WINDOW_HI {
         ret(c, 4); return Ok(());
     }
+    let backing = if object == 0 { None } else {
+        let backing = crate::kernel::mach(c.data().sys.task).memory_entry(object as u32);
+        let Some(backing) = backing else { ret(c, 4); return Ok(()); };
+        Some(backing)
+    };
+    let (len, backing_offset, data_offset) = if let Some((_, info)) = &backing {
+        let Some(offset) = offset.checked_add(if flags & 0x900000 != 0 { info.data_offset } else { 0 }) else {
+            ret(c, 4); return Ok(());
+        };
+        if offset.checked_add(size).is_none_or(|end| end > info.size) {
+            ret(c, 4); return Ok(());
+        }
+        let data_offset = if flags & 0x900000 == 0 { 0 } else {
+            let delta = offset & (crate::mem::PAGE - 1);
+            if flags & 0x800000 != 0 { delta & !0xfff } else { delta }
+        };
+        if info.is_copy {
+            // XNU maps an entry-list handle as a whole, even when the caller requests a smaller size.
+            (info.size, info.offset, data_offset)
+        } else {
+            let offset = offset - data_offset;
+            if offset % crate::mem::PAGE != 0 { ret(c, 4); return Ok(()); }
+            (crate::mem::page_up(size + data_offset), info.offset + offset, data_offset)
+        }
+    } else { (crate::mem::page_up(size), 0, 0) };
     let mem = h(c).mem;
     let a = if flags & 1 != 0 {
-        let a = c.data_mut().sys.arena.alloc(mem, size + mask);
+        let mask = mask | (crate::mem::PAGE - 1);
+        let a = c.data_mut().sys.arena.alloc(mem, len + mask);
         (a + mask) & !mask
     } else { mem.r64(pa) };
-    let len = crate::mem::page_up(size);
     if a % crate::mem::PAGE != 0 || a.checked_add(len).is_none_or(|end| end > crate::mem::WINDOW_HI) {
         ret(c, 4); return Ok(());
     }
-    if object == 0 {
-        mem.zero_map(a, len);
-        c.data_mut().sys.io.forget_mapping(a, len);
-    } else {
-        let Some((fd, base, available)) = crate::kernel::mach(c.data().sys.task).memory_entry(object as u32) else {
-            ret(c, 4); return Ok(());
-        };
-        if offset % crate::mem::PAGE != 0 || offset.checked_add(size).is_none_or(|end| end > available) {
-            unsafe { libc::close(fd); }
-            ret(c, 4); return Ok(());
-        }
+    if let Some((fd, _)) = backing {
         let prot = libc::PROT_READ | (c.data().stack_arg(0) as i32 & libc::PROT_WRITE);
         // Darwin POSIX shm objects accept MAP_SHARED only. A copy mapping takes a private snapshot instead.
         let result = unsafe { libc::mmap(if copy { std::ptr::null_mut() } else { mem.ptr(a).cast() }, len as usize, prot,
-            libc::MAP_SHARED | if copy { 0 } else { libc::MAP_FIXED }, fd, (base + offset) as libc::off_t) };
-        if result == libc::MAP_FAILED { unsafe { libc::close(fd); } ret(c, 3); return Ok(()); }
+            libc::MAP_SHARED | if copy { 0 } else { libc::MAP_FIXED }, fd.as_raw_fd(), backing_offset as libc::off_t) };
+        if result == libc::MAP_FAILED { ret(c, 3); return Ok(()); }
         if copy {
             mem.zero_map(a, len);
-            unsafe { std::ptr::copy_nonoverlapping(result.cast::<u8>(), mem.ptr(a), len as usize); libc::munmap(result, len as usize); libc::close(fd); }
+            unsafe { std::ptr::copy_nonoverlapping(result.cast::<u8>(), mem.ptr(a), len as usize); libc::munmap(result, len as usize); }
             c.data_mut().sys.io.forget_mapping(a, len);
-        } else { c.data_mut().sys.io.remember_mapping(a, len, fd, base + offset); }
+        } else { c.data_mut().sys.io.remember_mapping(a, len, fd.into_raw_fd(), backing_offset); }
+    } else {
+        mem.zero_map(a, len);
+        c.data_mut().sys.io.forget_mapping(a, len);
     }
-    mem.w64(pa, a);
+    mem.w64(pa, a + data_offset);
     ret(c, 0);
     Ok(())
 }
 fn h_vm_deallocate(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let (addr, size) = (x(c, 1), x(c, 2));
     if size != 0 {
-        h(c).mem.zero_map(addr, size);
-        c.data_mut().sys.io.forget_mapping(addr, crate::mem::page_up(size));
+        let base = addr & !(crate::mem::PAGE - 1);
+        let Some(end) = addr.checked_add(size).and_then(|end| end.checked_add(crate::mem::PAGE - 1))
+            .map(|end| end & !(crate::mem::PAGE - 1)).filter(|&end| end <= crate::mem::WINDOW_HI) else {
+            ret(c, 4); return Ok(());
+        };
+        h(c).mem.zero_map(base, end - base);
+        c.data_mut().sys.io.forget_mapping(base, end - base);
     }
     ret(c, 0);
     Ok(())
