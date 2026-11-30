@@ -15,24 +15,28 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
 struct Args {
     ring: PathBuf,
+    device: Option<PathBuf>,
     scale: f64,
     command: Vec<OsString>,
 }
 
 fn args() -> Result<Option<Args>> {
     let mut argv = env::args_os().skip(1);
-    let mut ring = env::temp_dir().join(format!("a64view-{}.ring", std::process::id()));
+    let mut ring: Option<PathBuf> = None;
+    let mut device: Option<PathBuf> = None;
     let mut scale = 1.0;
+    let mut command = Vec::new();
     while let Some(arg) = argv.next() {
         match arg.to_str() {
-            Some("--ring") => ring = argv.next().ok_or("--ring requires a path")?.into(),
+            Some("--ring") => ring = Some(argv.next().ok_or("--ring requires a path")?.into()),
+            Some("--device") => device = Some(argv.next().ok_or("--device requires a path")?.into()),
             Some("--scale") => {
                 scale = argv.next().ok_or("--scale requires a number")?.to_str()
                     .ok_or("invalid scale")?.parse::<f64>()?;
@@ -41,24 +45,27 @@ fn args() -> Result<Option<Args>> {
                 }
             }
             Some("--help" | "-h") => {
-                println!("usage: a64view [--ring <path>] [--scale <factor>] -- <command> [args...]\n\
-                    The child receives SIMFB_RING=<path> and paint input on stdin.\n\
-                    Default ring: the OS temporary directory / a64view-<viewer-pid>.ring\n\
-                    Scale is logical window points per frame point (default 1).\n\
-                    Mouse: draw/select; text: type; Backspace: erase; Escape: clear.");
+                println!("usage: a64view [--device <dir>] [--ring <path>] [--scale <factor>] [-- <command> [args...]]\n\
+                    Device: read <dir>/simfb.ring and send SimulatorHID input to <dir>/data/simhid.sock.\n\
+                    Without --device, a child command receives paint input on stdin.\n\
+                    With --device, a command is optional: omit it to attach to an existing boot.\n\
+                    Scale is logical window points per frame pixel (default 1).\n\
+                    Device Home: Cmd+Shift+H, Home or F1; drag from an edge for system gestures.\n\
+                    Paint: mouse draws; text types; Backspace erases; Escape clears.");
                 return Ok(None);
             }
             Some("--") => {
-                let command: Vec<_> = argv.collect();
-                if command.is_empty() {
-                    return Err("a command is required after --".into());
-                }
-                return Ok(Some(Args { ring, scale, command }));
+                command = argv.collect();
+                if command.is_empty() { return Err("a command is required after --".into()); }
+                break;
             }
             _ => return Err(format!("unknown option {arg:?}; use --help").into()),
         }
     }
-    Err("usage: a64view [--ring <path>] [--scale <factor>] -- <command> [args...]".into())
+    if command.is_empty() && device.is_none() { return Err("a child command or --device is required; use --help".into()); }
+    let ring = ring.unwrap_or_else(|| device.as_ref().map(|dir| dir.join("simfb.ring"))
+        .unwrap_or_else(|| env::temp_dir().join(format!("a64view-{}.ring", std::process::id()))));
+    Ok(Some(Args { ring, device, scale, command }))
 }
 
 // Child::kill targets only the PID we spawned. Always reap it, including on GUI errors.
@@ -102,7 +109,7 @@ impl Viewport {
 
 struct App {
     args: Args,
-    child: ChildGuard,
+    child: Option<ChildGuard>,
     input: Input,
     probe: Option<input::Probe>,
     window: Option<Rc<Window>>,
@@ -112,6 +119,8 @@ struct App {
     cursor: Option<PhysicalPosition<f64>>,
     dragging: bool,
     composing: bool,
+    modifiers: ModifiersState,
+    home_pressed: bool,
     sized: bool,
     next_poll: Instant,
     status: Option<ExitStatus>,
@@ -126,7 +135,8 @@ impl App {
 
     fn send(&mut self, event_loop: &ActiveEventLoop, event: InputEvent<'_>) {
         if let Err(e) = self.input.send(event) {
-            self.fail(event_loop, e);
+            if self.args.device.is_some() { eprintln!("a64view: device input: {e}"); }
+            else { self.fail(event_loop, e); }
         }
     }
 
@@ -136,10 +146,12 @@ impl App {
     }
 
     fn poll(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        if let Some(status) = self.child.0.try_wait()? {
-            self.status = Some(status);
-            event_loop.exit();
-            return Ok(());
+        if let Some(child) = &mut self.child {
+            if let Some(status) = child.0.try_wait()? {
+                self.status = Some(status);
+                event_loop.exit();
+                return Ok(());
+            }
         }
         if self.ring.is_none() {
             self.ring = Ring::open(&self.args.ring)?;
@@ -148,6 +160,7 @@ impl App {
             if ring.refresh(&self.args.ring)? { self.frame.seq = 0; }
             let old_size = (self.frame.width, self.frame.height);
             if ring.update(&mut self.frame)? {
+                self.input.set_size(self.frame.width, self.frame.height);
                 if let Some(window) = &self.window {
                     if !self.sized {
                         let _ = window.request_inner_size(LogicalSize::new(
@@ -241,7 +254,7 @@ impl ApplicationHandler for App {
         if self.probe.is_some() && matches!(&event,
             WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. }
             | WindowEvent::MouseInput { .. } | WindowEvent::KeyboardInput { .. }
-            | WindowEvent::Ime(_) | WindowEvent::Focused(_)) { return; }
+            | WindowEvent::ModifiersChanged(_) | WindowEvent::Ime(_) | WindowEvent::Focused(_)) { return; }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
@@ -271,6 +284,11 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 self.cursor = None;
                 self.composing = false;
+                self.modifiers = ModifiersState::empty();
+                if self.home_pressed {
+                    self.home_pressed = false;
+                    self.send(event_loop, InputEvent::Home(false));
+                }
                 if self.dragging {
                     self.dragging = false;
                     self.send(event_loop, InputEvent::Up);
@@ -282,13 +300,24 @@ impl ApplicationHandler for App {
                 self.send(event_loop, InputEvent::Text(&text));
             }
             WindowEvent::Ime(Ime::Disabled) => self.composing = false,
-            WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
-                if event.state == ElementState::Pressed && !self.composing => {
-                match event.logical_key {
-                    Key::Named(NamedKey::Backspace) => self.send(event_loop, InputEvent::Backspace),
-                    Key::Named(NamedKey::Escape) => self.send(event_loop, InputEvent::Clear),
-                    _ => {
-                        if let Some(text) = event.text { self.send(event_loop, InputEvent::Text(&text)); }
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                let home = self.args.device.is_some() && (matches!(event.logical_key, Key::Named(NamedKey::Home | NamedKey::F1))
+                    || matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("h")
+                        && (self.home_pressed || self.modifiers.super_key() && self.modifiers.shift_key())));
+                if home {
+                    let down = event.state == ElementState::Pressed;
+                    if self.home_pressed != down {
+                        self.home_pressed = down;
+                        self.send(event_loop, InputEvent::Home(down));
+                    }
+                } else if event.state == ElementState::Pressed && !self.composing {
+                    match event.logical_key {
+                        Key::Named(NamedKey::Backspace) => self.send(event_loop, InputEvent::Backspace),
+                        Key::Named(NamedKey::Escape) => self.send(event_loop, InputEvent::Clear),
+                        _ => {
+                            if let Some(text) = event.text { self.send(event_loop, InputEvent::Text(&text)); }
+                        }
                     }
                 }
             }
@@ -311,14 +340,19 @@ impl ApplicationHandler for App {
 fn run() -> Result<i32> {
     let Some(args) = args()? else { return Ok(0); };
     let event_loop = EventLoop::new()?;
-    let mut child = ChildGuard(Command::new(&args.command[0]).args(&args.command[1..])
-        .env("SIMFB_RING", &args.ring).stdin(Stdio::piped()).spawn()?);
-    let input = Input::new(child.0.stdin.take().ok_or("child stdin unavailable")?);
-    eprintln!("a64view: child PID {}, ring {}", child.0.id(), args.ring.display());
+    let mut child = if args.command.is_empty() { None } else {
+        Some(ChildGuard(Command::new(&args.command[0]).args(&args.command[1..])
+            .env("SIMFB_RING", &args.ring).stdin(if args.device.is_some() { Stdio::null() } else { Stdio::piped() }).spawn()?))
+    };
+    let input = if let Some(device) = &args.device { Input::device(device.join("data/simhid.sock"))? }
+        else { Input::new(child.as_mut().unwrap().0.stdin.take().ok_or("child stdin unavailable")?) };
+    if let Some(child) = &child { eprintln!("a64view: child PID {}", child.0.id()); }
+    eprintln!("a64view: ring {}", args.ring.display());
     let mut app = App {
         args, child, input, window: None, surface: None, ring: None,
         probe: input::Probe::from_env(),
         frame: Frame::default(), cursor: None, dragging: false, composing: false, sized: false,
+        modifiers: ModifiersState::empty(), home_pressed: false,
         next_poll: Instant::now(), status: None, error: None,
     };
     event_loop.run_app(&mut app)?;
