@@ -3,6 +3,7 @@
 //! and private dylibs whose addresses can coincide between processes. A validated batch owns a compiled
 //! wasmtime Module for its engine, while every process instantiates it with its own memory and table.
 //! A64SIM_MEMORY_CACHE=0 disables sharing for comparisons; A64SIM_CACHE=0 disables both cache layers.
+//! Retired build directories are atomically detached and removed in the background, never on guest startup.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -99,18 +100,34 @@ const MAGIC: &[u8; 8] = b"A64XLAT1";
 
 static DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
     let top = crate::CACHE_ROOT.as_ref()?.join("translations");
-    let name = format!("{}-{}-{}", env!("A64WASM_BUILD_ID"), crate::vm::BATCH_BLOCKS, crate::vm::CHECKED);
-    if let Ok(entries) = std::fs::read_dir(&top) {
-        for e in entries.flatten() {
-            if e.file_name() != name.as_str() {
-                let _ = std::fs::remove_dir_all(e.path());  // another translator build's entries
-            }
-        }
-    }
-    let dir = top.join(name);
+    let fusion = if std::env::var("A64WASM_BLOCK_FUSION").as_deref() == Ok("1") { "-fusion" } else { "" };
+    let build = directory(&top, env!("A64WASM_BUILD_ID"))?;
+    let dir = build.join(format!("{}-{}{}", crate::vm::BATCH_BLOCKS, crate::vm::CHECKED, fusion));
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
 });
+
+fn directory(top: &std::path::Path, name: &str) -> Option<PathBuf> {
+    let dir = top.join(name);
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut retired = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(top) {
+        for entry in entries.flatten() {
+            let old = entry.file_name();
+            if old == name || old.to_string_lossy().starts_with(".stale-") { continue; }
+            let stale = top.join(format!(".stale-{}-{}", old.to_string_lossy(), std::process::id()));
+            // Competing processes may all see the old directory; only the successful renamer retires it.
+            if std::fs::rename(entry.path(), &stale).is_ok() { retired.push(stale); }
+        }
+    }
+    if !retired.is_empty() {
+        // Cleanup failure leaves an isolated stale directory and cannot hold up a new guest.
+        let _ = std::thread::Builder::new().name("a64sim-cache-gc".into()).spawn(move || {
+            for stale in retired { let _ = std::fs::remove_dir_all(stale); }
+        });
+    }
+    Some(dir)
+}
 
 pub fn enabled() -> bool {
     *SHARE || DIR.is_some()
@@ -285,6 +302,29 @@ mod tests {
         let (module, cached) = batch.module(&second).unwrap();
         assert!(!cached);
         assert!(Engine::same(module.engine(), &second));
+    }
+
+    #[test]
+    fn concurrent_cache_initialization_detaches_old_builds() {
+        let top = std::env::temp_dir().join(format!("a64sim-cache-{}-{}", std::process::id(), key()));
+        let old = top.join("old-build");
+        let current = top.join("current-build");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("batch"), b"stale").unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("batch"), b"live").unwrap();
+        let barrier = Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                barrier.wait();
+                assert_eq!(directory(&top, "current-build"), Some(current.clone()));
+                assert_eq!(std::fs::read(current.join("batch")).unwrap(), b"live");
+            })).collect();
+            for worker in workers { worker.join().unwrap(); }
+        });
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(current.join("batch")).unwrap(), b"live");
+        let _ = std::fs::remove_dir_all(top);
     }
 
     #[test]

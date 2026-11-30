@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <unordered_map>
@@ -68,6 +69,26 @@ struct Funcs {
 
 constexpr uint32_t kHelperCount = 15;  // die .. start
 
+bool block_fusion_enabled(const BackendOptions &opt) {
+    static const bool enabled = [] {
+        const char *value = std::getenv("A64WASM_BLOCK_FUSION");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return opt.tail_calls && enabled;
+}
+
+struct FusionBlock { IR::Block *ir; size_t instructions; };
+using FusionBlocks = std::unordered_map<uint64_t, FusionBlock>;
+
+// Bound code duplication across both arms of every terminal, not just along one recursion path.
+struct Fusion {
+    static constexpr size_t kMaxExtraBlocks = 4, kMaxExtraIR = 192;
+    const FusionBlocks &blocks;
+    uint64_t entry;
+    std::array<uint64_t, kMaxExtraBlocks + 1> path;
+    size_t depth = 1, blocks_left = kMaxExtraBlocks, ir_left = kMaxExtraIR;
+};
+
 struct Emitter {
     const Layout &L;
     const Funcs &F;
@@ -83,6 +104,9 @@ struct Emitter {
     std::unordered_map<uint8_t, std::vector<uint32_t>> pool;      // ValType -> free locals
     std::vector<std::pair<ValType, uint32_t>> temps;               // this instruction's temporaries
     std::unordered_map<const IR::Inst *, size_t> uses_left;
+    Fusion *fusion = nullptr;
+    uint32_t terminal_depth = 0;  // Wasm if labels between this terminal and the function-entry loop
+    uint64_t block_pc = 0;
 
     Emitter(const Layout &l, const Funcs &f, const BackendOptions &o, Function &fn_, uint32_t np)
         : L(l), F(f), opt(o), fn(fn_), c(fn_.code), nparams(np) {}
@@ -169,9 +193,12 @@ struct Emitter {
             if (abi::dyn::kCommpageAt != abi::dyn::kCommpage) {  // the commpage, moved into a smaller window
                 c.get(t); c.i64c(int64_t(abi::dyn::kCommpage)); c.op(op::i64_sub);
                 c.i64c(int64_t(abi::dyn::kCommpageSize - size)); c.op(op::i64_gt_u);
-                c.if_(); c.i32c(kMsgFault); push(addr); c.call(F.die); c.end();
+                c.if_();
+                if (block_pc) st_store64_imm(abi::kPC, block_pc);
+                c.i32c(kMsgFault); push(addr); c.call(F.die); c.end();
                 c.get(t); c.i64c(int64_t(abi::dyn::kCommpage - abi::dyn::kCommpageAt)); c.op(op::i64_sub); c.set(t);
             } else {
+                if (block_pc) st_store64_imm(abi::kPC, block_pc);
                 c.i32c(kMsgFault);
                 push(addr);
                 c.call(F.die);
@@ -188,6 +215,7 @@ struct Emitter {
             c.i64c(int64_t(L.size - size));
             c.op(op::i64_gt_u);
             c.if_();
+            if (block_pc) st_store64_imm(abi::kPC, block_pc);
             c.i32c(kMsgFault);
             push(addr);
             c.call(F.die);
@@ -1408,6 +1436,54 @@ struct Emitter {
         c.get(r);
     }
 
+    void emit_block(IR::Block &block, uint64_t pc) {
+        block_pc = pc;
+        if (opt.count_blocks) {
+            a0(); st_load64(abi::kBlockCount); c.i64c(1); c.op(op::i64_add); c.i64_store(L.state + abi::kBlockCount);
+        }
+        if (L.m64) {  // Every fused block keeps its original preemption point and resume PC.
+            const uint32_t budget = fresh(I32);
+            st_load32(abi::kBudget); c.i32c(1); c.op(op::i32_sub); c.set(budget);
+            a0(); c.get(budget); c.i32_store(L.state + abi::kBudget);
+            c.get(budget); c.i32c(1); c.op(op::i32_lt_s);
+            c.if_(); st_store64_imm(abi::kPC, pc); c.ret(); c.end();
+        }
+        for (IR::Inst &i : block) emit(&i);
+        term(block.GetTerminal());
+    }
+
+    bool fuse(uint64_t pc) {
+        if (!fusion) return false;
+        if (pc == fusion->entry) { c.br(terminal_depth); return true; }
+        for (size_t i = 0; i < fusion->depth; ++i)
+            if (fusion->path[i] == pc) return false;
+        const auto found = fusion->blocks.find(pc);
+        if (found == fusion->blocks.end() || !fusion->blocks_left || found->second.instructions > fusion->ir_left)
+            return false;
+        const size_t code_size = c.b.size(), locals_size = fn.locals.size();
+        const size_t blocks_left = fusion->blocks_left, ir_left = fusion->ir_left;
+        --fusion->blocks_left;
+        fusion->ir_left -= found->second.instructions;
+        fusion->path[fusion->depth++] = pc;
+        try {
+            // IR values and reusable locals belong to one block. Keeping a separate emitter also makes a failed
+            // inline attempt reversible without copying the parent's register/local maps.
+            Emitter child(L, F, opt, fn, nparams);
+            child.fusion = fusion;
+            child.terminal_depth = terminal_depth;
+            child.emit_block(*found->second.ir, pc);
+        } catch (const std::runtime_error &) {
+            c.b.resize(code_size);
+            fn.locals.resize(locals_size);
+            fusion->blocks_left = blocks_left;
+            fusion->ir_left = ir_left;
+            --fusion->depth;
+            return false;  // Keep unsupported/hybrid blocks at their original entry and fault boundary.
+        }
+        --fusion->depth;
+        return true;
+    }
+
     // ---- terminals
     void dispatch_indirect() {  // pc is in the state
         if (!opt.tail_calls) { c.ret(); return; }
@@ -1423,6 +1499,7 @@ struct Emitter {
         c.return_call_indirect(F.t_void);
     }
     void link(uint64_t pc) {
+        if (fuse(pc)) return;
         auto it = F.block_func.find(pc);
         if (opt.tail_calls && it != F.block_func.end()) { c.return_call(it->second); return; }
         st_store64_imm(abi::kPC, pc);
@@ -1444,11 +1521,15 @@ struct Emitter {
             fallback(pc_of_location(ip->next.Value()));
         } else if (auto *cf = boost::get<If>(&t)) {
             cond(cf->if_);
-            c.if_(); term(cf->then_); c.else_(); term(cf->else_); c.end();
+            c.if_(); ++terminal_depth;
+            term(cf->then_); c.else_(); term(cf->else_);
+            --terminal_depth; c.end();
         } else if (auto *cb = boost::get<CheckBit>(&t)) {
             if (check_bit == ~0u) throw std::runtime_error("CheckBit without SetCheckBit");
             c.get(check_bit);
-            c.if_(); term(cb->then_); c.else_(); term(cb->else_); c.end();
+            c.if_(); ++terminal_depth;
+            term(cb->then_); c.else_(); term(cb->else_);
+            --terminal_depth; c.end();
         } else if (auto *ch = boost::get<CheckHalt>(&t)) {
             st_load32(abi::kHalt);
             c.if_(); c.ret(); c.end();
@@ -1759,16 +1840,20 @@ std::vector<uint8_t> emit_module(const MachO &m, const Translation &t, const Bac
     emit_helpers(mod, L, F, opt, hybrid);
 
     // ---- blocks
+    FusionBlocks fusion_blocks;
+    if (block_fusion_enabled(opt)) {
+        fusion_blocks.reserve(emitted.size());
+        for (auto &[pc, b] : emitted) fusion_blocks.emplace(pc, FusionBlock{b, b->size()});
+    }
     for (auto &[pc, b] : emitted) {
         Function &f = mod.funcs[F.block_func[pc] - mod.imports.size()];
         for (const IR::Inst &i : *b) stats.opcodes[IR::GetNameOf(i.GetOpcode())]++;
         Emitter e(L, F, opt, f, 0);
-        if (opt.count_blocks) {
-            e.a0(); e.st_load64(abi::kBlockCount); e.c.i64c(1); e.c.op(op::i64_add); e.c.i64_store(L.state + abi::kBlockCount);
-        }
+        Fusion fusion{fusion_blocks, pc, {pc}};
+        if (block_fusion_enabled(opt)) { e.fusion = &fusion; e.c.loop(); }
         try {
-            for (IR::Inst &i : *b) e.emit(&i);
-            e.term(b->GetTerminal());
+            e.emit_block(*b, pc);
+            if (block_fusion_enabled(opt)) e.c.end();
             stats.blocks++;
         } catch (const std::runtime_error &err) {  // whole block falls back (interpreter or runtime error)
             stats.unsupported[err.what()]++;
@@ -1922,19 +2007,19 @@ DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, IR::Block *>> &b
         f.name = name;
         mod.funcs.push_back(std::move(f));
     }
+    FusionBlocks fusion_blocks;
+    if (block_fusion_enabled(opt)) {
+        fusion_blocks.reserve(blocks.size());
+        for (auto &[pc, b] : blocks) fusion_blocks.emplace(pc, FusionBlock{b, b->size()});
+    }
     for (auto &[pc, b] : blocks) {
         Function &f = mod.funcs[F.block_func[pc] - mod.imports.size()];
         Emitter e(L, F, opt, f, 0);
-        {  // preemption point: budget -= 1; at <= 0 back to the host with pc = this block
-            const uint32_t t = e.fresh(I32);
-            e.st_load32(abi::kBudget); e.c.i32c(1); e.c.op(op::i32_sub); e.c.set(t);
-            e.a0(); e.c.get(t); e.c.i32_store(L.state + abi::kBudget);
-            e.c.get(t); e.c.i32c(1); e.c.op(op::i32_lt_s);
-            e.c.if_(); e.st_store64_imm(abi::kPC, pc); e.c.ret(); e.c.end();
-        }
+        Fusion fusion{fusion_blocks, pc, {pc}};
+        if (block_fusion_enabled(opt)) { e.fusion = &fusion; e.c.loop(); }
         try {
-            for (IR::Inst &i : *b) e.emit(&i);
-            e.term(b->GetTerminal());
+            e.emit_block(*b, pc);
+            if (block_fusion_enabled(opt)) e.c.end();
         } catch (const std::runtime_error &err) {  // the block stops the run with its pc; the host reports the opcode
             out.unsupported.push_back({pc, err.what()});
             f.locals.clear();
