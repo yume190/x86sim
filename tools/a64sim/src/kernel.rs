@@ -159,6 +159,14 @@ pub fn procs<R>(f: impl FnOnce(&mut HashMap<Task, Proc>) -> R) -> R {
 /// A64SIM_WAITGRAPH=<seconds>: periodically report every blocked guest thread and its last send / pending request.
 pub static WAITGRAPH: LazyLock<Option<u64>> = LazyLock::new(|| std::env::var("A64SIM_WAITGRAPH").ok()?.parse().ok());
 
+/// With wait graphs, A64SIM_IPC_COUNTS=<executable-name,...> summarizes traffic among the selected processes.
+pub static IPC_COUNTS: LazyLock<Option<Vec<String>>> = LazyLock::new(|| {
+    WAITGRAPH.as_ref()?;
+    let names: Vec<_> = std::env::var("A64SIM_IPC_COUNTS").ok()?.split(',')
+        .filter(|name| !name.is_empty()).map(str::to_owned).collect();
+    (!names.is_empty()).then_some(names)
+});
+
 struct BlockedThread {
     description: String,
     deadline: Option<Instant>,
@@ -262,6 +270,16 @@ pub fn start_waitgraph() {
         }
         for line in mach(0).queued_report() {
             eprintln!("a64sim:   queued: {line}");
+        }
+        if let Some(selected) = IPC_COUNTS.as_ref() {
+            let traffic = mach(0).traffic_snapshot();
+            for ((from, to, id), counts) in traffic {
+                let (Some(sender), Some(receiver)) = (names.get(&from), names.get(&to)) else { continue; };
+                if selected.contains(sender) && selected.contains(receiver) {
+                    eprintln!("a64sim:   ipc: pid {from} {sender} -> pid {to} {receiver} id={id:#x} messages={} inline_bytes={} complex={}",
+                        counts.messages, counts.inline_bytes, counts.complex);
+                }
+            }
         }
     });
 }

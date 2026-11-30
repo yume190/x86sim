@@ -199,6 +199,13 @@ struct Space {
     next_name: u32,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct MessageTraffic {
+    pub messages: u64,
+    pub inline_bytes: u64,
+    pub complex: u64,
+}
+
 /// The kernel's IPC state, shared by every process (kernel.rs locks it). `names`, `by_port` and `next_name` are the
 /// space of the task that holds the lock (`cur`); the other tasks' spaces wait in `spaces`.
 #[derive(Default)]
@@ -223,6 +230,8 @@ pub struct Mach {
     /// tasks with a new message on one of their ports since the lock was taken (kernel.rs rings their bells)
     pub rung: Vec<Task>,
     pub sent: u64,
+    /// Guest sends by sender, receiving task and message ID, enabled only with wait-graph IPC counts.
+    traffic: HashMap<(Task, Task, u32), MessageTraffic>,
     /// launchd_sim's service port (CoreSimulator keeps a send right to it)
     sim_service: Option<PortId>,
     pub iokit: crate::iokit::Registry,
@@ -775,6 +784,11 @@ impl Mach {
             format!("port {i} {owner} set {:?}: {} messages, ids {}", p.set, p.q.len(), ids.join(" "))
         })).collect()
     }
+    pub fn traffic_snapshot(&self) -> Vec<((Task, Task, u32), MessageTraffic)> {
+        let mut rows: Vec<_> = self.traffic.iter().map(|(key, counts)| (*key, *counts)).collect();
+        rows.sort_unstable_by_key(|(key, _)| *key);
+        rows
+    }
     fn remove_timer(&mut self, p: PortId) {
         if self.ports[p].timer.is_some_and(|at| at != 0) {
             if let Some(heap) = self.timers.get_mut(&self.ports[p].receiver) {
@@ -947,6 +961,13 @@ fn send(mach: &mut Mach, mem: Mem, bytes: Vec<u8>) -> u32 {
         mach.serve(p, s, r, mem, bytes, reply, descs);
         mach.consume_dest(p, r);
         return 0;
+    }
+    if crate::kernel::IPC_COUNTS.is_some() {
+        let key = (mach.cur, mach.ports[p].receiver, rd32(&bytes, 20));
+        let counts = mach.traffic.entry(key).or_default();
+        counts.messages += 1;
+        counts.inline_bytes += bytes.len() as u64;
+        counts.complex += u64::from(bits & BITS_COMPLEX != 0);
     }
     mach.enqueue(p, bytes, r, reply, descs);
     0
