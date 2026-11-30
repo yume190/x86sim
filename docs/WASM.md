@@ -463,7 +463,11 @@ The final VM/FP16 runner passes 76 suite checks, including all 3344 FP16 Native 
 FPSR/NZCV, and RenderBox encoding `0x2eca2580`). `vmregions` matches all 17 Native rows, covering CoreAnimation's
 147456-byte allocation at offset 32; allocator-chosen malloc tags are not fixed, while explicit tags are checked.
 Native app launch/Home interaction is under verification. The first click test exposed the blocking-read issue
-described above; the corrected runner passes all 76 suite checks. The successful home boot artifacts are in
+described above. A second issue was simhid's 8-bit `Boolean` constructor parameters where IOKit requires 32-bit
+`boolean_t`; the shared declarations and `hidevents` regression fix that ABI mismatch. The suite passes 78 checks
+with its Native HID reference running inside an existing Apple simulator. The temporary revised framework was
+built for Mac comparison; Linux execution is unavailable here, and the existing Linux shim build path now packages
+the shared header. The new integrated interaction run has not yet verified app launch/Home. The successful home boot artifacts are in
 `tools/a64sim/target/work/renderbox-vm-boot-qnq0ai1q/` (`frame.png`, `command.json`, `result.json`, `stderr.log`).
 
 Build and run (macOS arm64). The runtime is the one `runtime-fetch.py` downloads, as in x86Sim (no Mac, no Apple

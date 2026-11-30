@@ -19,6 +19,13 @@ Arm64 notes: the touchscreen HID props must include `displayUUID` = `x86Sim-main
 socket thread (not `dispatch_async`) and serialize `handle_line` with a mutex (`dispatch_sync` was a silent
 no-op under the A64 JIT).
 
+The private digitizer and keyboard constructors use Mach `boolean_t` (32 bits), not CF `Boolean` (8 bits).
+Their declarations live in `host/simhid/hid_events.h`, shared with `tools/a64sim/tests/hidevents.c`.
+The distinction matters for packed arm64 stack arguments: the narrower declaration let a hand's release read
+padding as a nonzero touch flag. The regression checks hand/finger range and touch, plus keyboard down/up.
+Its Native reference runs inside an already booted Apple simulator (`A64SIM_NATIVE_DEVICE=<UDID>` for the suite);
+the guest always compares against the recorded Native result.
+
 ## Socket protocol
 
 ```

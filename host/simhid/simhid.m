@@ -30,10 +30,9 @@ typedef uint32_t IOOptionBits;
 #include <stdio.h>
 #include <time.h>
 
-typedef struct __IOHIDEvent* IOHIDEventRef;
+#include "hid_events.h"
 typedef struct __IOHIDService* IOHIDServiceRef;
 typedef struct __IOHIDEventSystem* IOHIDEventSystemRef_;
-typedef double IOHIDFloat;
 
 // IOKit private (IOHIDFamily: IOHIDServicePrivate.h / IOHIDEventSystemPrivate.h). The callback table layout was read
 // from the runtime's IOKit (__IOHIDServiceCreateVirtualNoInit copies 0x58 bytes when version == 2; the service calls
@@ -55,14 +54,6 @@ typedef struct {
 extern IOHIDServiceRef _IOHIDServiceCreateVirtual(CFAllocatorRef, uint64_t serviceID, const VirtualCallbacks*, void* target, void* refcon);
 extern void _IOHIDEventSystemAddService(IOHIDEventSystemRef_, IOHIDServiceRef);
 extern void _IOHIDServiceDispatchEvent(IOHIDServiceRef, IOHIDEventRef);
-extern IOHIDEventRef IOHIDEventCreateDigitizerEvent(CFAllocatorRef, uint64_t ts, uint32_t transducerType, uint32_t index,
-	uint32_t identity, uint32_t eventMask, uint32_t buttonMask, IOHIDFloat x, IOHIDFloat y, IOHIDFloat z,
-	IOHIDFloat tipPressure, IOHIDFloat barrelPressure, Boolean range, Boolean touch, IOOptionBits options);
-extern IOHIDEventRef IOHIDEventCreateDigitizerFingerEvent(CFAllocatorRef, uint64_t ts, uint32_t index, uint32_t identity,
-	uint32_t eventMask, IOHIDFloat x, IOHIDFloat y, IOHIDFloat z, IOHIDFloat tipPressure, IOHIDFloat twist,
-	Boolean range, Boolean touch, IOOptionBits options);
-extern IOHIDEventRef IOHIDEventCreateKeyboardEvent(CFAllocatorRef, uint64_t ts, uint32_t usagePage, uint32_t usage,
-	Boolean down, IOOptionBits flags);
 extern void IOHIDEventAppendEvent(IOHIDEventRef, IOHIDEventRef, IOOptionBits);
 extern void IOHIDEventSetIntegerValue(IOHIDEventRef, uint32_t field, CFIndex value);
 // Models 2: kIOHIDEventTypeHingeAngle (44): fields 1 AngleDegrees, 2 MechanicalAngleDegrees, 3 velocity (deg/s),

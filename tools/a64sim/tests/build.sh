@@ -38,6 +38,7 @@
 #   callbackwait guest callbacks that block on other threads: pthread_once / os_once / os_alloc_once, TSD destructors, atexit
 #   vmregions VM region queries across malloc, tagged mappings, protection splits, holes, files and thread stacks
 #   fp16ops FEAT_FP16 arithmetic, comparisons and conversions with FPCR modes, FPSR and the RenderBox instruction
+#   hidevents digitizer/keyboard down-up state through the same private constructor declarations as simhid
 # Linux: SDK_IOS from build/linux-env.sh (sdks/iPhoneSimulator.sdk); macOS: xcrun's SDK. No pointer authentication
 # (the translator has no PAC instructions). usage: build.sh <out dir>
 set -eu
@@ -91,6 +92,7 @@ rm -f "$OUT/neonfp_cases.o"
 "$CC" $CFLAGS -O1 "$HERE/callbackwait.c" -o "$OUT/callbackwait"
 "$CC" $CFLAGS -O1 "$HERE/vmregions.c" -o "$OUT/vmregions"
 "$CC" $CFLAGS -O1 -march=armv8.2-a+fp16 "$HERE/fp16ops.c" -o "$OUT/fp16ops"
-for t in hello neonfp threads mach spawn portsreg io launchops cgdraw simfb vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry blockloops filemodes sqlitemodes callbackwait vmregions fp16ops; do
+"$CC" $CFLAGS -O1 "$HERE/hidevents.c" -framework CoreFoundation -framework IOKit -o "$OUT/hidevents"
+for t in hello neonfp threads mach spawn portsreg io launchops cgdraw simfb vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry blockloops filemodes sqlitemodes callbackwait vmregions fp16ops hidevents; do
     codesign -s - -f "$OUT/$t" 2>/dev/null || true  # ad-hoc signature: only needed to run it natively on a Mac
 done

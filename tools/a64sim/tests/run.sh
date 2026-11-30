@@ -39,6 +39,7 @@
 #   callbackwait callbacks run from hosted functions (once, TSD destructors) can block until another thread posts
 #   vmregions VM region boundaries, protections, tags, holes and stack/guard queries
 #   fp16ops half-precision arithmetic, conversions and FPCR/FPSR semantics, including the RenderBox FCMGT encoding
+#   hidevents HID contact/button state (Native needs a booted Apple simulator: A64SIM_NATIVE_DEVICE=<UDID>)
 # Expected output: tests/expected/*, recorded by running the same binaries natively on an arm64 Mac; there this
 # script re-runs them natively too and checks the recording (with the device variables Foundation needs natively).
 # usage: run.sh <iOS simulator RuntimeRoot> [out dir (default target/tests)]
@@ -62,17 +63,25 @@ native=0
 mkdir -p "$OUT/device"
 # simfb loads x86Sim's arm64 SimFramebuffer.framework (bash build/mac-build-arm64-shims.sh simfb); skipped without it
 FW=$(cd "$HERE/../../.." && pwd)/host/simfb/arm64/SimFramebuffer.framework/SimFramebuffer
-tests="hello neonfp threads mach spawn portsreg io launchops cgdraw vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry blockloops filemodes sqlitemodes callbackwait vmregions fp16ops"
+tests="hello neonfp threads mach spawn portsreg io launchops cgdraw vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry blockloops filemodes sqlitemodes callbackwait vmregions fp16ops hidevents"
 [ -f "$FW" ] && tests="$tests simfb" || echo "skip simfb (no $FW)"
 for t in $tests; do
     args=""; [ "$t" = hello ] && args="a b"
-    if [ "$native" = 1 ]; then
+    if [ "$native" = 1 ] && { [ "$t" != hidevents ] || [ -n "${A64SIM_NATIVE_DEVICE:-}" ]; }; then
         [ "$t" = cgdraw ] && args="$OUT/cgdraw.native.png"
         # natively the framework writes its frame to a file ("-"): its ring wakes the reader with a Linux trap
         [ "$t" = simfb ] && args="$FW - $OUT/simfb.native.bgra"
-        DYLD_ROOT_PATH="$ROOT" SIMULATOR_ROOT="$ROOT" SIMULATOR_SHARED_RESOURCES_DIRECTORY="$OUT/device" CFFIXED_USER_HOME="$OUT/device" \
-            "$OUT/$t" $args > "$OUT/$t.native"; rc=$?
+        if [ "$t" = hidevents ]; then
+            # Private HID constructors require the CoreSimulator launch context under macOS code-signing policy.
+            SIMCTL_CHILD_DYLD_ROOT_PATH="$ROOT" xcrun simctl spawn "$A64SIM_NATIVE_DEVICE" "$(cd "$OUT" && pwd)/$t" \
+                > "$OUT/$t.native"; rc=$?
+        else
+            DYLD_ROOT_PATH="$ROOT" SIMULATOR_ROOT="$ROOT" SIMULATOR_SHARED_RESOURCES_DIRECTORY="$OUT/device" CFFIXED_USER_HOME="$OUT/device" \
+                "$OUT/$t" $args > "$OUT/$t.native"; rc=$?
+        fi
         check "$t.native (recording)" "$HERE/expected/$t.out" "$(cat "$HERE/expected/$t.rc")" "$OUT/$t.native" "$rc"
+    elif [ "$native" = 1 ] && [ "$t" = hidevents ]; then
+        echo "skip hidevents.native (set A64SIM_NATIVE_DEVICE to a booted Apple simulator UDID)"
     fi
     [ "$t" = cgdraw ] && args="$OUT/cgdraw.a64sim.png"
     [ "$t" = simfb ] && args="$FW $OUT/simfb.ring $OUT/simfb.a64sim.bgra"

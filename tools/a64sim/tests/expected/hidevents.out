@@ -1,0 +1,6 @@
+hand down range=1 touch=1
+finger down range=1 touch=1
+hand up range=0 touch=0
+finger up range=0 touch=0
+keyboard down down=1
+keyboard up down=0

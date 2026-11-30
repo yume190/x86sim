@@ -66,7 +66,7 @@ simfb)
 		-install_name /System/Library/PrivateFrameworks/SimFramebuffer.framework/SimFramebuffer -framework CoreFoundation \
 		-framework CoreGraphics -framework IOSurface -lobjc -o SimFramebuffer simfb.c" ;;
 simhid)
-	tar cf - -C "$X/host/simhid" simhid.m | build a64hid "$X/host/simhid/arm64$SUF/SimulatorHID.framework/SimulatorHID" "$CC \
+	tar cf - -C "$X/host/simhid" simhid.m hid_events.h | build a64hid "$X/host/simhid/arm64$SUF/SimulatorHID.framework/SimulatorHID" "$CC \
 		-O1 -Wall -Wno-unused-parameter -fno-objc-arc -dynamiclib -install_name /System/Library/PrivateFrameworks/SimulatorHID.framework/SimulatorHID \
 		-framework Foundation -framework IOKit -lobjc -o SimulatorHID simhid.m" ;;
 metalhostd)
