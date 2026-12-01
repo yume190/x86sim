@@ -35,6 +35,7 @@
 #   blockloops byte-scan loops and cooperative block-budget yields across threads (translator, block fusion on or off)
 #   filemodes file creation modes: open / openat / guarded_open*, mkfifo, shm_open under umask 022 (sys.rs, io.rs)
 #   sqlitemodes a SQLite WAL database's file modes (db, -wal, -shm) and a second connection reading it
+#   selectfds select on low guest fds whose host fds are above FD_SETSIZE (shared host fd table; io.rs)
 #   callbackwait guest callbacks that block on other threads: pthread_once / os_once / os_alloc_once, TSD destructors, atexit
 #   vmregions VM region queries across malloc, tagged mappings, protection splits, holes, files and thread stacks
 #   fp16ops FEAT_FP16 arithmetic, comparisons and conversions with FPCR modes, FPSR and the RenderBox instruction
@@ -93,6 +94,7 @@ rm -f "$OUT/neonfp_cases.o"
 "$CC" $CFLAGS -O1 "$HERE/vmregions.c" -o "$OUT/vmregions"
 "$CC" $CFLAGS -O1 -march=armv8.2-a+fp16 "$HERE/fp16ops.c" -o "$OUT/fp16ops"
 "$CC" $CFLAGS -O1 "$HERE/hidevents.c" -framework CoreFoundation -framework IOKit -o "$OUT/hidevents"
-for t in hello neonfp threads mach spawn portsreg io launchops cgdraw simfb vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry blockloops filemodes sqlitemodes callbackwait vmregions fp16ops hidevents; do
+"$CC" $CFLAGS -O1 "$HERE/selectfds.c" -o "$OUT/selectfds"
+for t in hello neonfp threads mach spawn portsreg io launchops cgdraw simfb vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry blockloops filemodes sqlitemodes callbackwait vmregions fp16ops hidevents selectfds; do
     codesign -s - -f "$OUT/$t" 2>/dev/null || true  # ad-hoc signature: only needed to run it natively on a Mac
 done

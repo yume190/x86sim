@@ -225,21 +225,31 @@ fn h_select(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
         Some(Duration::from_secs(sec as u64).saturating_add(Duration::from_nanos(frac as u64 * (1_000_000_000 / scale as u64))))
     };
     let sets = [x(c, 1), x(c, 2), x(c, 3)];
-    let mut hostsets: [libc::fd_set; 3] = unsafe { std::mem::zeroed() };
+    // Host descriptor numbers are a64sim's (compiled-module mmaps keep thousands open), not the guest's: the host
+    // sets are sized to the highest host fd and passed to Darwin's unlimited select, never bounded by FD_SETSIZE.
+    unsafe extern "C" {
+        #[link_name = "select$DARWIN_EXTSN"]
+        fn select_unlimited(n: i32, r: *mut u32, w: *mut u32, e: *mut u32, tv: *mut libc::timeval) -> i32;
+    }
+    let mut wanted = Vec::new();
     let mut max = -1;
     for g in 0..n {
         for (j, at) in sets.iter().enumerate() {
             if *at != 0 && m.r32(*at + (g / 32 * 4) as u64) & (1 << (g % 32)) != 0 {
                 let fd = c.data().sys.fds.host(g);
                 if fd < 0 { finish_wait(c); fail(c, libc::EBADF); return Ok(()); }
-                if fd >= libc::FD_SETSIZE as i32 { finish_wait(c); fail(c, libc::EINVAL); return Ok(()); }
-                unsafe { libc::FD_SET(fd, &mut hostsets[j]); }
+                wanted.push((j, fd));
                 max = max.max(fd);
             }
         }
     }
+    let words = ((max + 32) / 32).max(1) as usize;
+    let mut hostsets = [vec![0u32; words], vec![0u32; words], vec![0u32; words]];
+    for &(j, fd) in &wanted { hostsets[j][fd as usize / 32] |= 1 << (fd % 32); }
+    let isset = |set: &[u32], fd: i32| fd >= 0 && (fd as usize) < set.len() * 32 && set[fd as usize / 32] & (1 << (fd % 32)) != 0;
     let mut tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
-    let r = unsafe { libc::select(max + 1, &mut hostsets[0], &mut hostsets[1], &mut hostsets[2], &mut tv) };
+    let [r0, r1, r2] = &mut hostsets;
+    let r = unsafe { select_unlimited(max + 1, r0.as_mut_ptr(), r1.as_mut_ptr(), r2.as_mut_ptr(), &mut tv) };
     if r == 0 && timeout != Some(Duration::ZERO) && retry(c, timeout, |h| {
         use std::fmt::Write as _;
         let mut text = format!("{} timeout={timeout:?} fds=[", if pselect { "pselect" } else { "select" });
@@ -264,7 +274,7 @@ fn h_select(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
             let mut output = 0;
             for bit in 0..32 {
                 let g = word * 32 + bit;
-                if g < n && input & (1 << bit) != 0 && unsafe { libc::FD_ISSET(c.data().sys.fds.host(g), &hostsets[j]) } {
+                if g < n && input & (1 << bit) != 0 && isset(&hostsets[j], c.data().sys.fds.host(g)) {
                     output |= 1 << bit;
                     count += 1;
                 }
