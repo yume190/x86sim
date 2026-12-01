@@ -276,6 +276,21 @@ fn launchd_bootstrap(root: &str, device: &std::path::Path, env: &[String]) -> Re
         std::fs::create_dir_all(d)?;
     }
     for label in std::env::var("A64SIM_JOBS").unwrap_or_default().split(',').filter(|l| !l.is_empty()) {
+        // label=program: a RunAtLoad job of a host-built guest program (x86Sim's host/openurl: app install / launch
+        // requests), as mksimdevice.py's test jobs. xpcproxy_sim prefixes the path with the runtime root (after
+        // resolving its symlinks), so the path climbs back out of it.
+        if let Some((label, program)) = label.split_once('=') {
+            let depth = std::fs::canonicalize(root)?.components().count() - 1;
+            let program = "/..".repeat(depth) + &std::fs::canonicalize(program)?.display().to_string();
+            let log = esc(&device.join(format!("data/var/log/{label}.log")).display().to_string());
+            std::fs::write(daemons.join(format!("{label}.plist")), format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+                 \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key>\
+                 <string>{}</string><key>ProgramArguments</key><array><string>{}</string></array><key>RunAtLoad</key>\
+                 <true/><key>StandardOutPath</key><string>{log}</string><key>StandardErrorPath</key><string>{log}</string>\
+                 </dict></plist>\n", esc(label), esc(&program)))?;
+            continue;
+        }
         let (src, dst) = [("LaunchDaemons", &daemons), ("LaunchAngels", &angels)].into_iter()
             .map(|(d, to)| (format!("{root}/System/Library/{d}/{label}.plist"), to))
             .find(|(p, _)| std::path::Path::new(p).exists())
