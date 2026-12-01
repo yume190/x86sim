@@ -38,7 +38,8 @@ uint64_t pc_of_location(uint64_t unique_hash);
 // One block from pc (dynarmic's A64::Translate + the backend-free passes)
 std::unique_ptr<Dynarmic::IR::Block> translate_block(uint64_t pc, const std::function<std::optional<uint32_t>(uint64_t)> &read_code,
                                                      bool optimize);
-// Its statically known successors: branch targets, side exits, call return addresses; into_calls: a call's target too
-void static_successors(const Dynarmic::IR::Block &block, std::vector<uint64_t> &out, bool into_calls = true);
+// Statically known successors; call_targets optionally receives direct callees independently of into_calls.
+void static_successors(const Dynarmic::IR::Block &block, std::vector<uint64_t> &out, bool into_calls = true,
+                       std::vector<uint64_t> *call_targets = nullptr);
 
 }  // namespace a64wasm

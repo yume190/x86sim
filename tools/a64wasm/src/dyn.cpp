@@ -19,6 +19,9 @@
 #include "dynarmic/common/fp/op/FPHalf.h"
 #include "dynarmic/common/math_util.h"
 #include "dynarmic/ir/basic_block.h"
+#include "dynarmic/ir/microinstruction.h"
+#include "dynarmic/ir/opcodes.h"
+#include "dynarmic/ir/terminal.h"
 #include "translate.h"
 #include "wasm_backend.h"
 
@@ -43,9 +46,9 @@ extern "C" a64wasm_batch *a64wasm_translate(void *ctx, a64wasm_read32_fn read32,
         std::vector<std::pair<uint64_t, Dynarmic::IR::Block *>> blocks;
         std::deque<uint64_t> work{pc};
         std::set<uint64_t> seen{pc};
-        // The batch is the part of pc's function reachable from it: what is already translated elsewhere plays no
-        // part (the same pc gives the same module in every process and run). Calls are not followed into the callee
-        // (it is its own batch, shared by its callers); the call's return address is.
+        std::vector<uint64_t> callees;
+        // Discover the caller before adding bounded single-block leaf callees. Neither phase consults the host's
+        // translated-PC set: the batch remains a pure function of its instruction words.
         while (!work.empty() && blocks.size() < max_blocks) {
             const uint64_t at = work.front();
             work.pop_front();
@@ -56,15 +59,42 @@ extern "C" a64wasm_batch *a64wasm_translate(void *ctx, a64wasm_read32_fn read32,
             blocks.push_back({at, &b});
             out->guest_insns += b.CycleCount();
             std::vector<uint64_t> next;
-            static_successors(b, next, false);
+            static_successors(b, next, false, &callees);
             for (uint64_t n : next) {
                 if (n & 3 || !seen.insert(n).second) continue;
                 work.push_back(n);
             }
         }
+        const size_t entry_blocks = blocks.size();
+        size_t leaf_blocks = 0, leaf_insns = 0;
+        for (uint64_t at : callees) {
+            if (leaf_blocks == 4 || leaf_insns == 24 || blocks.size() == max_blocks) break;
+            if ((at & 3) || !seen.insert(at).second) continue;
+            // Avoid translating a large speculative block: an admitted leaf ends in BR or RET within eight words.
+            bool small = false;
+            for (uint64_t offset = 0; offset < 32; offset += 4) {
+                const auto word = read_code(at + offset);
+                if (!word) break;
+                if ((*word & 0xfffffc1f) == 0xd65f0000 || (*word & 0xfffffc1f) == 0xd61f0000) { small = true; break; }
+            }
+            if (!small) continue;
+            auto leaf = translate_block(at, read_code, true);
+            const auto &terminal = leaf->GetTerminal();
+            if ((!boost::get<Dynarmic::IR::Term::PopRSBHint>(&terminal) &&
+                 !boost::get<Dynarmic::IR::Term::FastDispatchHint>(&terminal)) ||
+                leaf->CycleCount() > 8 || leaf->CycleCount() > 24 - leaf_insns) continue;
+            bool calls = false;
+            for (const auto &inst : *leaf) calls |= inst.GetOpcode() == Dynarmic::IR::Opcode::PushRSB;
+            if (calls) continue;
+            ++leaf_blocks;
+            leaf_insns += leaf->CycleCount();
+            out->guest_insns += leaf->CycleCount();
+            blocks.push_back({at, leaf.get()});
+            owned.push_back(std::move(leaf));
+        }
         BackendOptions opt;
         opt.checked_memory = checked != 0;
-        out->m = emit_dyn_module(blocks, opt);
+        out->m = emit_dyn_module(blocks, opt, entry_blocks);
     } catch (const std::exception &e) {
         out->error = e.what();
     }

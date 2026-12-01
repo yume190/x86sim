@@ -58,7 +58,8 @@ std::unique_ptr<IR::Block> translate_block(uint64_t pc, const std::function<std:
     return block;
 }
 
-void static_successors(const IR::Block &block, std::vector<uint64_t> &out, bool into_calls) {
+void static_successors(const IR::Block &block, std::vector<uint64_t> &out, bool into_calls,
+                       std::vector<uint64_t> *call_targets) {
     bool call = false;
     for (const IR::Inst &inst : block) {
         switch (inst.GetOpcode()) {
@@ -68,6 +69,7 @@ void static_successors(const IR::Block &block, std::vector<uint64_t> &out, bool 
         default: break;
         }
     }
+    if (call && call_targets) terminal_successors(block.GetTerminal(), *call_targets);
     if (into_calls || !call) terminal_successors(block.GetTerminal(), out);  // a call block's terminal: the callee
 }
 

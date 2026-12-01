@@ -51,7 +51,9 @@ struct DynModule {
     std::vector<uint64_t> pcs;                                  // block i's guest pc
     std::vector<std::pair<uint64_t, std::string>> unsupported;  // blocks that stop the run: pc, IR opcode
 };
-DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, Dynarmic::IR::Block *>> &blocks, const BackendOptions &opt);
+// Only the first entry_blocks are table entries; appended leaf callees are emitted directly in their callers.
+DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, Dynarmic::IR::Block *>> &blocks, const BackendOptions &opt,
+                          size_t entry_blocks);
 // The module every batch imports "rt" (umulh, smulh, the divisions, bswap32/64) from: instantiate it once per store.
 std::vector<uint8_t> emit_dyn_runtime();
 

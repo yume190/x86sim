@@ -2,6 +2,7 @@
 // x64 backend (backend/x64/emit_x64*.cpp), which is the reference the frontend was written against.
 #include "wasm_backend.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -64,6 +65,7 @@ struct Funcs {
     uint32_t fpv = ~0u;     // dynamic mode: a64.fpv(op, a, b, c) -> v128 (a64.fp on every lane)
     uint32_t vint = ~0u;    // dynamic mode: a64.vint(op, a, b) -> v128 (saturating integer NEON; a64wasm_dyn.h)
     std::unordered_map<uint64_t, uint32_t> block_func;  // guest pc -> function index (this module)
+    std::unordered_map<uint64_t, IR::Block *> leaf_block;  // bounded private callees, emitted in their callers
     // (dynamic mode keeps no table indices of other modules: a batch's wasm depends only on its guest code, so one
     // compiled module serves every process and run; branches out of the batch go through lookup)
 };
@@ -110,6 +112,7 @@ struct Emitter {
     Fusion *fusion = nullptr;
     uint32_t terminal_depth = 0;  // Wasm if labels between this terminal and the function-entry loop
     uint64_t block_pc = 0;
+    uint64_t call_return_pc = 0, inline_return_pc = 0;
 
     Emitter(const Layout &l, const Funcs &f, const BackendOptions &o, Function &fn_, uint32_t np)
         : L(l), F(f), opt(o), fn(fn_), c(fn_.code), nparams(np) {}
@@ -494,7 +497,8 @@ struct Emitter {
         auto call2 = [&](uint32_t f) { push(A(0)); push(A(1)); c.call(f); c.set(result(i)); };
         auto sel = [&](uint8_t cmp) { push(A(0)); push(A(1)); push(A(0)); push(A(1)); c.op(cmp); c.select(); c.set(result(i)); };
         switch (o) {
-        case Op::Void: case Op::Identity: case Op::PushRSB: case Op::A64DataMemoryBarrier:
+        case Op::PushRSB: call_return_pc = pc_of_location(A(0).GetU64()); return;
+        case Op::Void: case Op::Identity: case Op::A64DataMemoryBarrier:
         case Op::A64DataSynchronizationBarrier: case Op::A64InstructionSynchronizationBarrier:
         case Op::A64InstructionCacheOperationRaised:
         case Op::GetCarryFromOp: case Op::GetOverflowFromOp: case Op::GetNZCVFromOp:  // emitted with their op
@@ -1533,9 +1537,31 @@ struct Emitter {
         return true;
     }
 
+    bool inline_leaf(uint64_t pc) {
+        if (!L.m64 || !opt.tail_calls || !F.block_func.count(call_return_pc)) return false;
+        const auto leaf = F.leaf_block.find(pc);
+        if (leaf == F.leaf_block.end()) return false;
+        const size_t code_size = c.b.size(), calls_size = c.calls.size(), locals_size = fn.locals.size();
+        try {
+            Emitter child(L, F, opt, fn, nparams);
+            child.inline_return_pc = call_return_pc;
+            child.emit_block(*leaf->second, pc);
+        } catch (const std::runtime_error &) {
+            c.b.resize(code_size);
+            c.calls.resize(calls_size);
+            fn.locals.resize(locals_size);
+            return false;
+        }
+        return true;
+    }
+
     // ---- terminals
-    void dispatch_indirect() {  // pc is in the state
+    void dispatch_indirect(bool returning = false) {  // pc is in the state
         if (!opt.tail_calls) { c.ret(); return; }
+        if (returning && inline_return_pc) {
+            st_load64(abi::kPC); c.i64c(int64_t(inline_return_pc)); c.op(op::i64_eq);
+            c.if_(); c.return_call(F.block_func.at(inline_return_pc)); c.end();
+        }
         if (L.m64) {
             // Keep the probe in the transferring block: a helper call forces another Wasm frame and reloads vmctx.
             namespace dyn = abi::dyn;
@@ -1562,6 +1588,7 @@ struct Emitter {
         c.return_call_indirect(F.t_void);
     }
     void link(uint64_t pc) {
+        if (inline_leaf(pc)) return;
         if (fuse(pc)) return;
         auto it = F.block_func.find(pc);
         if (opt.tail_calls && it != F.block_func.end()) { c.return_call(it->second); return; }
@@ -1576,7 +1603,8 @@ struct Emitter {
         using namespace IR::Term;
         if (auto *l = boost::get<LinkBlock>(&t)) link(pc_of_location(l->next.Value()));
         else if (auto *f = boost::get<LinkBlockFast>(&t)) link(pc_of_location(f->next.Value()));
-        else if (boost::get<PopRSBHint>(&t) || boost::get<FastDispatchHint>(&t)) dispatch_indirect();
+        else if (boost::get<PopRSBHint>(&t)) dispatch_indirect(true);
+        else if (boost::get<FastDispatchHint>(&t)) dispatch_indirect();
         else if (boost::get<ReturnToDispatch>(&t)) c.ret();
         else if (auto *ip = boost::get<Interpret>(&t)) {
             st_store64_imm(abi::kPC, pc_of_location(ip->next.Value()));
@@ -2026,7 +2054,8 @@ std::vector<uint8_t> emit_dyn_runtime() {
 }
 
 // ---- dynamic mode: one module per batch of blocks, translated while the program runs (a64sim)
-DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, IR::Block *>> &blocks, const BackendOptions &opt) {
+DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, IR::Block *>> &blocks, const BackendOptions &opt,
+                          size_t entry_blocks) {
     namespace dyn = abi::dyn;
     Layout L;
     L.m64 = true;
@@ -2054,7 +2083,9 @@ DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, IR::Block *>> &b
     // umulh .. bswap64 live once in the runtime module (emit_dyn_runtime), avoiding their compilation per batch.
     for (const auto &h : dyn_runtime_helpers(mod, F)) *h.idx = mod.import_func("rt", h.name, mod.types[h.type]);
     DynModule out;
-    for (auto &[pc, b] : blocks) {
+    for (size_t k = entry_blocks; k < blocks.size(); ++k) F.leaf_block.emplace(blocks[k].first, blocks[k].second);
+    for (size_t k = 0; k < std::min(entry_blocks, blocks.size()); ++k) {
+        auto [pc, b] = blocks[k];
         F.block_func[pc] = mod.func_index(mod.funcs.size());
         mod.table.push_back(F.block_func[pc]);
         out.pcs.push_back(pc);
@@ -2070,7 +2101,8 @@ DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, IR::Block *>> &b
         fusion_blocks.reserve(blocks.size());
         for (auto &[pc, b] : blocks) fusion_blocks.emplace(pc, FusionBlock{b, b->size()});
     }
-    for (auto &[pc, b] : blocks) {
+    for (size_t k = 0; k < std::min(entry_blocks, blocks.size()); ++k) {
+        auto [pc, b] = blocks[k];
         Function &f = mod.funcs[F.block_func[pc] - mod.imports.size()];
         Emitter e(L, F, opt, f, 0);
         Fusion fusion{fusion_blocks, pc, {pc}};
