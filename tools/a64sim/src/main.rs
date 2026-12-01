@@ -200,6 +200,23 @@ fn device_env(root: &str, dir: &std::path::Path) -> Result<Vec<String>> {
     if caps.exists() {
         env.push(format!("SIMULATOR_CAPABILITIES={}", std::fs::canonicalize(&caps)?.display()));
     }
+    // FrontBoard kills an app whose scene takes over 10 s of wall-clock time to create or to answer an update
+    // (0x8BADF00D "scene-create" / "scene-update watchdog transgression"). Translated code runs ~10x slower than
+    // native, so SpringBoard (FrontBoard's host, defaults domain com.apple.springboard) gets 30x those allowances
+    // through FrontBoard's own scale overrides: Settings needs ~36 s from tap to its first frame.
+    let springboard = dir.join("data/Library/Preferences/com.apple.springboard.plist");
+    let ok = std::process::Command::new("python3")
+        .args(["-c", "import os,plistlib,sys\n\
+p=sys.argv[1]\n\
+d=plistlib.load(open(p,'rb')) if os.path.exists(p) else {}\n\
+want={k:30.0 for k in ('FBLaunchWatchdogScaleOverride','FBLaunchWatchdogFirstPartyScaleOverride',\
+'FBLaunchWatchdogResumeScaleOverride','DeviceSceneUpdateTimeLimitScale')}\n\
+if any(d.get(k)!=v for k,v in want.items()): \
+d.update(want); plistlib.dump(d,open(p+'.tmp','wb'),fmt=plistlib.FMT_BINARY); os.replace(p+'.tmp',p)"])
+        .arg(&springboard).status().map_or(false, |s| s.success());
+    if !ok {
+        eprintln!("a64sim: cannot set FrontBoard's watchdog scales in {} (python3 needed)", springboard.display());
+    }
     let fb = repo.join("host/simfb/arm64/SimFramebuffer.framework/SimFramebuffer");
     if fb.exists() {
         env.push(format!("SIMULATOR_FRAMEBUFFER_FRAMEWORK={}", std::fs::canonicalize(&fb)?.display()));

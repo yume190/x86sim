@@ -575,6 +575,21 @@ compiled 76,095 translated batches, 215 s of its 253 s CPU in Cranelift. Evidenc
 `tools/a64sim/target/work/native-interaction-b39e2ejl/` (`home-before-tap-window.png`, `app-after-tap-4m-window.png`,
 `home-after-app-window.png`).
 
+**App launch and Home with dyld snapshots [measured, 2026-12-02, `a64view --device` with `A64VIEW_TEST_INPUT`, no OS
+input events].** FrontBoard gives an app 10 s of wall-clock time to create its scene and 10 s to answer a scene update,
+then kills it (0x8BADF00D, "scene-create" / "scene-update watchdog transgression"). Preferences, ~10x slower than
+native, hit both: killed before its first frame (a black screen), and again ~16 s after Home once it had drawn. a64sim
+now merges FrontBoard's own overrides into SpringBoard's defaults (`com.apple.springboard`) at every boot:
+`FBLaunchWatchdogScaleOverride`, `FBLaunchWatchdogFirstPartyScaleOverride`, `FBLaunchWatchdogResumeScaleOverride` and
+`DeviceSceneUpdateTimeLimitScale` at 30 (`tools/a64sim/src/main.rs` `device_env`). With them, no watchdog kill in 60 s
+after Home:
+
+| warm boot, dyld snapshots restored | run 1 | run 2 |
+|---|---|---|
+| home screen | 56.1 s | 48.1 s |
+| tap Settings -> first change / content drawn | 13.9 / 26.2 s | 15.7 / 28.7 s |
+| Home -> back on the home screen | 8.4 s | 7.9 s |
+
 Build and run (macOS arm64). The runtime is the one `runtime-fetch.py` downloads, as in x86Sim (no Mac, no Apple
 ID; needs `ipsw` and 7-Zip). The suite passes on it (42/42, iOS 27.2 24B8117); with 26 checks it passed the same on
 the runtime Xcode installs:
