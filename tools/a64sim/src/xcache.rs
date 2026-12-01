@@ -2,11 +2,14 @@
 //! position or other batches' indices in it), so one translation and one compiled module serve every process and
 //! run. Disk entries and the in-memory cache validate the reads, including for executables and private dylibs whose
 //! addresses can coincide between processes. A validated batch owns a compiled wasmtime Module for its engine, while
-//! every process instantiates it with its own memory, table and table base.
-//! A64SIM_MEMORY_CACHE=0 disables sharing for comparisons; A64SIM_CACHE=0 disables both cache layers.
-//! Retired build directories are atomically detached and removed in the background, never on guest startup.
+//! every process instantiates it with its own memory, table and table base. Serialized modules live beside translations;
+//! each translation records its wasm digest once at save, so disk hits mmap the matching module without hashing or
+//! compression. Incompatible modules are recompiled and atomically replaced, never modified under a live mmap.
+//! A64SIM_MODULE_CACHE=0 disables compiled-module disk storage; A64SIM_MEMORY_CACHE=0 disables in-memory sharing;
+//! A64SIM_CACHE=0 disables all cache layers. Retired build directories are detached and removed in the background.
 
 use std::collections::HashMap;
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use wasmtime::{Engine, Module, Result};
@@ -27,6 +30,7 @@ pub struct Inputs {
 pub struct Batch {
     pub translation: Translation,
     inputs: RecordedInputs,
+    compiled: Option<PathBuf>,
     module: Mutex<Option<Module>>,
 }
 
@@ -48,7 +52,20 @@ impl Batch {
         if let Some(module) = slot.as_ref().filter(|m| Engine::same(m.engine(), engine)) {
             return Ok((module.clone(), true));
         }
-        let module = Module::new(engine, &self.translation.wasm)?;
+        // SAFETY: these private cache files contain only Module::serialize output for the wasm digest recorded in
+        // the translation. Writers replace files by rename, preserving the inode of every live mmap.
+        let module = self.compiled.as_ref().and_then(|p| unsafe { Module::deserialize_file(engine, p).ok() });
+        let module = match module {
+            Some(module) => module,
+            None => {
+                let module = Module::new(engine, &self.translation.wasm)?;
+                if let Some(p) = &self.compiled {
+                    let saved = module.serialize().and_then(|bytes| Ok(atomic_write(p, &bytes)?));
+                    if let Err(e) = saved { eprintln!("a64sim: compiled module cache: {e}"); }
+                }
+                module
+            }
+        };
         *slot = Some(module.clone());
         Ok((module, false))
     }
@@ -78,23 +95,59 @@ pub fn batch(pc: u64, read: impl Fn(u64) -> Option<u32>,
             return Ok((batch, Source::Memory));
         }
     }
-    let (translation, inputs, source) = if let Some((t, inputs)) = load(pc, &read) {
-        (t, inputs, Source::Disk)
+    let (translation, inputs, compiled, source) = if let Some((t, inputs, compiled)) = load(pc, &read) {
+        (t, inputs, compiled, Source::Disk)
     } else {
         let (t, inputs) = create()?;
-        if let Err(e) = save(pc, &inputs, &t) { eprintln!("a64sim: translation cache: {e}"); }
-        (t, inputs.into(), Source::Fresh)
+        let compiled = match save(pc, &inputs, &t) {
+            Ok(compiled) => {
+                if DIR.is_some() { ON_DISK.lock().unwrap().insert(pc); }
+                compiled
+            }
+            Err(e) => { eprintln!("a64sim: translation cache: {e}"); None }
+        };
+        (t, inputs.into(), compiled, Source::Fresh)
     };
-    let batch = Arc::new(Batch { translation, inputs, module: Mutex::new(None) });
+    let batch = Arc::new(Batch { translation, inputs, compiled, module: Mutex::new(None) });
     if let Some(versions) = versions.as_mut() { versions.push(Arc::downgrade(&batch)); }
     Ok((batch, source))
 }
+
+/// Whether a translation of the batch at pc exists already (in a live process or on disk), so running the block in
+/// the interpreter first would only delay code that is ready. The disk index is the directory's names, read once.
+pub fn cached(pc: u64) -> bool {
+    if SHARE.then(|| MEMORY.lock().unwrap().get(&pc).cloned()).flatten()
+        .is_some_and(|v| v.lock().unwrap().iter().any(|b| b.strong_count() != 0)) {
+        return true;
+    }
+    ON_DISK.lock().unwrap().contains(&pc)
+}
+
+static ON_DISK: LazyLock<Mutex<std::collections::HashSet<u64>>> = LazyLock::new(|| {
+    let names = DIR.as_ref().and_then(|d| std::fs::read_dir(d).ok());
+    Mutex::new(names.into_iter().flatten().flatten()
+        .filter_map(|e| u64::from_str_radix(e.file_name().to_str()?, 16).ok()).collect())
+});
 
 fn valid(inputs: &RecordedInputs, read: &impl Fn(u64) -> Option<u32>) -> bool {
     inputs.reads.iter().all(|&(pc, word)| read(pc) == word)
 }
 
-const MAGIC: &[u8; 8] = b"A64XLAT2";
+const MAGIC: &[u8; 8] = b"A64XLAT3";
+
+static MODULE_STORE: LazyLock<bool> = LazyLock::new(|| std::env::var("A64SIM_MODULE_CACHE").as_deref() != Ok("0"));
+
+fn compiled_path(digest: &[u8]) -> Option<PathBuf> {
+    if !*MODULE_STORE { return None; }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut name = String::with_capacity(69);
+    for &b in digest {
+        name.push(HEX[(b >> 4) as usize] as char);
+        name.push(HEX[(b & 15) as usize] as char);
+    }
+    name.push_str(".cmod");
+    Some(DIR.as_ref()?.join(name))
+}
 
 static DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
     let top = crate::CACHE_ROOT.as_ref()?.join("translations");
@@ -157,12 +210,13 @@ impl Reader<'_> {
 }
 
 /// the cached translation of the batch at pc, if the code it was made from is unchanged
-fn load(pc: u64, read: impl Fn(u64) -> Option<u32>) -> Option<(Translation, RecordedInputs)> {
+fn load(pc: u64, read: impl Fn(u64) -> Option<u32>) -> Option<(Translation, RecordedInputs, Option<PathBuf>)> {
     let bytes = std::fs::read(path(pc)?).ok()?;
     let mut r = Reader(&bytes);
     if r.take(MAGIC.len())? != MAGIC {
         return None;
     }
+    let compiled = compiled_path(r.take(32)?);
     // Disk inputs are already deduplicated. Rebuilding callback hash tables only to freeze them again costs
     // allocations and hashing on every miss in the in-memory cache.
     let count = r.u32()? as usize;
@@ -185,14 +239,18 @@ fn load(pc: u64, read: impl Fn(u64) -> Option<u32>) -> Option<(Translation, Reco
     }
     let n = r.u32()? as usize;
     let wasm = r.take(n)?.to_vec();
-    Some((Translation { wasm, pcs, guest_insns, unsupported }, RecordedInputs { reads: reads.into_boxed_slice() }))
+    Some((Translation { wasm, pcs, guest_insns, unsupported }, RecordedInputs { reads: reads.into_boxed_slice() }, compiled))
 }
 
 /// stores a translation and what it was made from (written to a temporary file, then renamed into place)
-fn save(pc: u64, seen: &Inputs, t: &Translation) -> std::io::Result<()> {
-    let Some(p) = path(pc) else { return Ok(()) };
-    let mut b = Vec::with_capacity(t.wasm.len() + 13 * seen.reads.len() + 64);
+fn save(pc: u64, seen: &Inputs, t: &Translation) -> std::io::Result<Option<PathBuf>> {
+    let Some(p) = path(pc) else { return Ok(None) };
+    // Hash only when saving a new translation, never when loading or deserializing a disk hit. Content-derived
+    // names keep a live batch paired with its own module even when another executable overwrites the same pc.
+    let digest = Sha256::digest(&t.wasm);
+    let mut b = Vec::with_capacity(t.wasm.len() + 13 * seen.reads.len() + 96);
     b.extend_from_slice(MAGIC);
+    b.extend_from_slice(&digest);
     b.extend_from_slice(&(seen.reads.len() as u32).to_le_bytes());
     for (&a, &w) in &seen.reads {
         b.extend_from_slice(&a.to_le_bytes());
@@ -212,12 +270,19 @@ fn save(pc: u64, seen: &Inputs, t: &Translation) -> std::io::Result<()> {
     }
     b.extend_from_slice(&(t.wasm.len() as u32).to_le_bytes());
     b.extend_from_slice(&t.wasm);
+    atomic_write(&p, &b)?;
+    Ok(compiled_path(&digest))
+}
+
+/// Rename preserves existing mmaps and readers see either complete version. Failed writes leave no temporary file.
+fn atomic_write(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     // Threads in different guest processes share the host PID: each writer needs its own temporary name.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = p.with_extension(format!("{}.{serial}.tmp", std::process::id()));
-    std::fs::write(&tmp, &b)?;
-    std::fs::rename(&tmp, &p)
+    let result = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, p));
+    if result.is_err() { let _ = std::fs::remove_file(tmp); }
+    result
 }
 
 #[cfg(test)]
@@ -274,7 +339,7 @@ mod tests {
     #[test]
     fn compiled_modules_never_cross_engines() {
         let (translation, inputs) = translation(0x100000000, 1);
-        let batch = Batch { translation, inputs: inputs.into(), module: Mutex::new(None) };
+        let batch = Batch { translation, inputs: inputs.into(), compiled: None, module: Mutex::new(None) };
         let first = Engine::default();
         let second = Engine::default();
         assert!(!batch.module(&first).unwrap().1);
@@ -282,6 +347,53 @@ mod tests {
         let (module, cached) = batch.module(&second).unwrap();
         assert!(!cached);
         assert!(Engine::same(module.engine(), &second));
+    }
+
+    #[test]
+    fn disk_modules_reload_and_replace_incompatible_engines() {
+        let pc = key();
+        let compiled = path(pc).unwrap().with_extension("test.cmod");
+        let make = || {
+            let (translation, inputs) = translation(pc, 1);
+            Batch { translation, inputs: inputs.into(), compiled: Some(compiled.clone()), module: Mutex::new(None) }
+        };
+        let first = Engine::default();
+        let batch = make();
+        let (module, _) = batch.module(&first).unwrap();
+        assert_eq!(std::fs::read(&compiled).unwrap(), module.serialize().unwrap());
+        let modified = std::fs::metadata(&compiled).unwrap().modified().unwrap();
+        let reloaded = make();
+        let (mapped, _) = reloaded.module(&first).unwrap();
+        assert_eq!(std::fs::metadata(&compiled).unwrap().modified().unwrap(), modified);
+
+        let mut config = wasmtime::Config::new();
+        config.consume_fuel(true);
+        let incompatible = Engine::new(&config).unwrap();
+        assert!(unsafe { Module::deserialize_file(&incompatible, &compiled) }.is_err());
+        let replacement = make();
+        replacement.module(&incompatible).unwrap();
+        assert!(unsafe { Module::deserialize_file(&incompatible, &compiled) }.is_ok());
+        assert!(unsafe { Module::deserialize_file(&first, &compiled) }.is_err());
+        // Replacing the directory entry must not invalidate the original mmap or compiled module.
+        let mut store = wasmtime::Store::new(&first, ());
+        wasmtime::Instance::new(&mut store, &mapped, &[]).unwrap();
+        let _ = std::fs::remove_file(compiled);
+    }
+
+    #[test]
+    fn overwritten_pc_retains_translation_module_identity() {
+        let pc = key();
+        let (first, inputs) = translation(pc, 1);
+        let original = save(pc, &inputs, &first).unwrap();
+        let mut second = translation(pc, 2).0;
+        second.wasm.extend_from_slice(b"\0\x02\x01x"); // an empty custom section named x
+        let replacement = save(pc, &inputs, &second).unwrap();
+        assert_ne!(original, replacement);
+        let (loaded, _, compiled) = load(pc, |_| Some(1)).unwrap();
+        assert_eq!(loaded.wasm, second.wasm);
+        assert_eq!(compiled, replacement);
+        assert_eq!(original, compiled_path(&Sha256::digest(&first.wasm)));
+        if let Some(p) = path(pc) { let _ = std::fs::remove_file(p); }
     }
 
     #[test]
@@ -314,7 +426,7 @@ mod tests {
         inputs.reads.insert(pc + 8, None);
         save(pc, &inputs, &translation).unwrap();
         let read = |a| if a == pc { Some(0xd65f03c0) } else { None };
-        let (loaded, recorded) = load(pc, read).unwrap();
+        let (loaded, recorded, _) = load(pc, read).unwrap();
         assert_eq!(loaded.wasm, translation.wasm);
         assert_eq!(loaded.pcs, translation.pcs);
         assert!(valid(&recorded, &read));

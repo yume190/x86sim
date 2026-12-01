@@ -7,8 +7,8 @@
 //!   a64sim --root <iOS RuntimeRoot> [--device <dir>] [--simhost] [--trace] <executable> [args...]
 //!   --simhost: the program's bootstrap port is CoreSimulator's (launchd_sim's handshake, mach.rs Service::SimHost)
 //!   A64SIM_STATS=1: translation statistics at exit; A64SIM_PROCS=1: every posix_spawn
-//!   caches in $A64SIM_CACHE_DIR (default ~/.cache/a64sim): translations (xcache.rs) and compiled modules;
-//!   A64SIM_CACHE=0 disables both
+//!   $A64SIM_CACHE_DIR (default ~/.cache/a64sim): translations and mmap-ready compiled batch modules (xcache.rs);
+//!   A64SIM_CACHE=0 disables all caches; A64SIM_MODULE_CACHE=0 disables compiled-module disk storage
 
 mod kernel;
 mod kq;
@@ -34,7 +34,7 @@ fn die(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
-/// $A64SIM_CACHE_DIR (default ~/.cache/a64sim): translations/ (xcache.rs) and modules/; A64SIM_CACHE=0: none
+/// $A64SIM_CACHE_DIR (default ~/.cache/a64sim): translations/ includes serialized batch modules; A64SIM_CACHE=0: none
 pub static CACHE_ROOT: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
     if std::env::var("A64SIM_CACHE").as_deref() == Ok("0") {
         return None;
@@ -45,28 +45,14 @@ pub static CACHE_ROOT: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
     }
 });
 
-/// wasmtime's compilation cache: keyed by the SHA-256 of the module's bytes and the compiler's settings, so a batch
-/// translated to the same wasm as in an earlier run is loaded instead of compiled
-/// A64SIM_MODULE_CACHE=0 skips this disk cache while retaining translation and in-memory caches.
-static CACHE: LazyLock<Option<Cache>> = LazyLock::new(|| {
-    if std::env::var("A64SIM_MODULE_CACHE").as_deref() == Ok("0") {
-        return None;
-    }
-    let dir = CACHE_ROOT.as_ref()?.join("modules");
-    let mut c = CacheConfig::new();
-    c.with_directory(&dir);
-    Some(Cache::new(c).unwrap_or_else(|e| die(format!("module cache {}: {e:?}", dir.display()))))
-});
-
 pub fn report_stats(h: &Host) {
     if std::env::var_os("A64SIM_STATS").is_none() {
         return;
     }
     let s = &h.stats;
-    let cached = CACHE.as_ref().map_or(String::new(), |c| format!(" ({} from the cache)", c.cache_hits()));
     eprintln!("a64sim: {} batches ({} from the translation cache), {} blocks, {} guest instructions, {} bytes of wasm; \
-               translate {:.1} ms, wasm compile{} {:.1} ms; {} dispatcher entries, {} host calls; {} unsupported blocks",
-              s.batches, s.cached_batches, s.blocks, s.guest_insns, s.wasm_bytes, s.translate_ns as f64 / 1e6, cached,
+               translate {:.1} ms, wasm compile {:.1} ms; {} dispatcher entries, {} host calls; {} unsupported blocks",
+              s.batches, s.cached_batches, s.blocks, s.guest_insns, s.wasm_bytes, s.translate_ns as f64 / 1e6,
               s.compile_ns as f64 / 1e6, s.entries, s.svcs, h.unsupported.len());
     let (live, slots, free) = kernel::mach(h.sys.task).port_counts();
     eprintln!("a64sim: ports live={live} slots={slots} free={free}; guest thread records={}", h.sys.th.list.len());
@@ -236,7 +222,7 @@ fn device_env(root: &str, dir: &std::path::Path) -> Result<Vec<String>> {
 /// starts the program as the first process (a64sim's own pid) and runs it on this thread; returns its wait status
 fn run(root: &str, device: &std::path::Path, exe: &str, gargs: &[String], trace: bool, simhost: bool) -> Result<i32> {
     let mut cfg = Config::new();
-    cfg.wasm_memory64(true).wasm_tail_call(true).wasm_simd(true).cache(CACHE.clone());
+    cfg.wasm_memory64(true).wasm_tail_call(true).wasm_simd(true);
     crate::vm::configure(&mut cfg)?;
     let engine = Engine::new(&cfg)?;
     let _ = proc::BOOT.set(proc::Boot { root: root.to_string(), trace, engine });

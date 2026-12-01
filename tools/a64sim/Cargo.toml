@@ -6,7 +6,7 @@ description = "Runs arm64 iOS-simulator Mach-Os (Apple's dyld_sim and dyld share
 build = "build.rs"
 
 [dependencies]
-wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation", "cache"] }
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation"] }
 libc = "0.2"
 smallvec = "1.16"
 # code-directory hashes (csops CS_OPS_CDHASH), already in Cargo.lock through wasmtime

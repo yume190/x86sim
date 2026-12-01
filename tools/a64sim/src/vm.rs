@@ -157,6 +157,8 @@ impl Host {
         if self.known.contains_key(&pc) { return false; }
         let count = self.interp_counts.entry(pc).or_default();
         if *count >= self.interp_limit { return false; }
+        // Code another process or an earlier run translated is ready: load it rather than interpret it first.
+        if *count == 0 && xcache::cached(pc) { *count = self.interp_limit; return false; }
         // A preemption without executing does not consume this PC's cold-tier allowance.
         let budget = self.mem.r32(STATE + K_BUDGET) as i32 - 1;
         if budget <= 0 {
