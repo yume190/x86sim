@@ -97,3 +97,11 @@ add_executable(a64interp interp/native_main.cpp interp/interp_glue.cpp src/macho
 	${D}/backend/x64/a64_interp.cpp)
 target_include_directories(a64interp PRIVATE src)
 target_link_libraries(a64interp PRIVATE dynarmic_frontend)
+
+# Native cold-block tier linked by a64sim; separate glue preserves the standalone/WASI interpreter ABI.
+add_library(a64sim_interp STATIC interp/sim_glue.cpp ${D}/backend/x64/a64_interp.cpp)
+target_include_directories(a64sim_interp PRIVATE src)
+target_link_libraries(a64sim_interp PUBLIC dynarmic_frontend)
+add_executable(a64sim-interp-test EXCLUDE_FROM_ALL interp/sim_test.cpp)
+target_include_directories(a64sim-interp-test PRIVATE src)
+target_link_libraries(a64sim-interp-test PRIVATE a64sim_interp)

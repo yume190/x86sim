@@ -24,11 +24,12 @@ fn main() {
     }
     assert!(cfg.status().expect("cmake").success(), "cmake configure of tools/a64wasm failed");
     assert!(
-        Command::new("ninja").arg("-C").arg(&out).arg("a64wasm_core").status().expect("ninja").success(),
-        "building a64wasm_core failed"
+        Command::new("ninja").arg("-C").arg(&out).args(["a64wasm_core", "a64sim_interp"]).status().expect("ninja").success(),
+        "building a64wasm_core and a64sim_interp failed"
     );
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=a64wasm_core");
+    println!("cargo:rustc-link-lib=static=a64sim_interp");
     println!("cargo:rustc-link-lib=static=dynarmic_frontend");
     println!("cargo:rustc-link-lib=dylib={}", if cfg!(target_os = "macos") { "c++" } else { "stdc++" });
     // the translator's identity for the translation cache (src/xcache.rs): FNV-1a of the two libraries linked
@@ -39,15 +40,16 @@ fn main() {
         }
     }
     println!("cargo:rustc-env=A64WASM_BUILD_ID={id:016x}");
-    for d in ["src", "include", "CMakeLists.txt"] {
+    for d in ["src", "include", "interp", "CMakeLists.txt"] {
         println!("cargo:rerun-if-changed={}", src.join(d).display());
     }
-    // These are the frontend/IR/reference-helper inputs linked above; native backend
-    // sources and generated build output do not participate in a64sim's translator.
+    // Frontend/IR/reference helpers plus the cold-block interpreter linked above.
     for input in [
         "src/dynarmic/frontend/A64", "src/dynarmic/frontend/decoder",
         "src/dynarmic/frontend/imm.cpp", "src/dynarmic/frontend/imm.h",
         "src/dynarmic/frontend/A32/a32_types.cpp", "src/dynarmic/frontend/A32/a32_types.h",
+        "src/dynarmic/backend/x64/a64_interp.cpp", "src/dynarmic/backend/x64/a64_interp.h",
+        "src/dynarmic/backend/x64/a64_jitstate.h", "src/dynarmic/backend/x64/nzcv_util.h",
         "src/dynarmic/ir", "src/dynarmic/common",
         "externals/mcl/include", "externals/mcl/src/assert.cpp", "externals/fmt/include",
         "src/dynarmic/CMakeLists.txt", "CMakeLists.txt",

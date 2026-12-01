@@ -6,6 +6,8 @@
 //! code probes (abi::dyn::kHash) and calls the block.
 //! A64SIM_PROFILE=1 emits per-task translation/compile/instantiate/dispatch clocks and host-thread CPU time;
 //! the memory base in each record lets vmmap attribute file-backed and private residency to each guest store.
+//! A64SIM_INTERP=N runs cold blocks natively up to N times before translation (default 128, 0 disables it).
+//! Unsupported instructions and guest memory faults resume in the translator at the first unexecuted PC.
 
 use crate::mem::Mem;
 use crate::sys::Sys;
@@ -80,6 +82,7 @@ mod ffi {
         _p: [u8; 0],
     }
     extern "C" {
+        pub fn a64sim_interp_block(base: *mut u8) -> c_int;
         pub fn a64wasm_translate(ctx: *mut c_void, rd: Read32, pc: u64, max: u32, checked: c_int) -> *mut Batch;
         pub fn a64wasm_runtime_wasm(len: *mut usize) -> *const u8;
         pub fn a64wasm_batch_wasm(b: *const Batch, len: *mut usize) -> *const u8;
@@ -126,6 +129,9 @@ pub struct Host {
     funcs: Vec<Option<TypedFunc<(), ()>>>,
     batches: Vec<Arc<xcache::Batch>>, // keeps reusable metadata alive as long as this process's instances
     known: HashMap<u64, u32>,
+    /// Native executions before a PC is translated; zero disables the cold tier.
+    interp_limit: u32,
+    interp_counts: HashMap<u64, u32>,
     /// filled slots of the guest-visible block hash (HASH); see hash_insert
     hash_used: u32,
     pub unsupported: HashMap<u64, String>,
@@ -139,8 +145,35 @@ pub struct Host {
 
 impl Host {
     pub fn new(mem: Mem, table: Option<Table>, sys: Sys, trace: bool) -> Host {
+        let interp_limit = std::env::var("A64SIM_INTERP").ok().and_then(|s| s.parse().ok()).unwrap_or(128);
         Host { mem, table, linker: None, funcs: vec![None], batches: Vec::new(), known: HashMap::new(), hash_used: 0, unsupported: HashMap::new(), sys,
+               interp_limit, interp_counts: HashMap::new(),
                stats: Stats::default(), trace, depth: 0, stack_top: 0, profile: Profile::new() }
+    }
+    /// Interpret a cold PC once. Unsupported instructions and faults leave PC at the translation boundary.
+    fn interpret(&mut self) -> bool {
+        if self.interp_limit == 0 { return false; }
+        let pc = self.pc();
+        if self.known.contains_key(&pc) { return false; }
+        let count = self.interp_counts.entry(pc).or_default();
+        if *count >= self.interp_limit { return false; }
+        // A preemption without executing does not consume this PC's cold-tier allowance.
+        let budget = self.mem.r32(STATE + K_BUDGET) as i32 - 1;
+        if budget <= 0 {
+            self.mem.w32(STATE + K_BUDGET, 0);
+            return true;
+        }
+        *count += 1;
+        let started = self.profile.as_ref().filter(|p| p.execution_depth == 0).map(|_| Instant::now());
+        let fallback = unsafe { ffi::a64sim_interp_block(self.mem.base) } != 0;
+        if let Some(started) = started { self.stats.execute_ns += started.elapsed().as_nanos() as u64; }
+        if fallback {
+            // Translate immediately at the first unsupported/faulting instruction, including after a supported prefix.
+            false
+        } else {
+            self.mem.w32(STATE + K_BUDGET, budget as u32);
+            true
+        }
     }
     pub fn x(&self, i: usize) -> u64 {
         self.mem.r64(STATE + 8 * i as u64)
@@ -413,6 +446,7 @@ fn run_loop(cx: &mut impl AsContextMut<Data = Host>, owner: usize, stop_pc: u64)
                 continue;
             }
         }
+        if cx.as_context_mut().data_mut().interpret() { continue; }
         let pc = cx.as_context().data().pc();
         let idx = block_at(cx, pc)?;
         let f = cx.as_context().data().funcs[idx as usize].clone().ok_or_else(|| format_err!("no function at {idx}"))?;
