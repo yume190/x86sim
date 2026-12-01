@@ -47,6 +47,9 @@ pub struct Sys {
     /// job's stdio is /dev/null; with OS_ACTIVITY_DT_MODE its os_log goes there too)
     pub echo: bool,
     pub next_port: u64,
+    /// where this launch saves its dyld snapshot at the "before initializers" helper (dsnap.rs); None: it restored
+    /// one, or snapshots are off
+    pub dyld_snapshot: Option<std::path::PathBuf>,
     pub th: crate::thread::Threads,
     pub kq: crate::kq::Kqueues,
     /// this process's pid (its Mach task) and the bell its scheduler listens to (kernel.rs)
@@ -1295,6 +1298,14 @@ fn h_mmap(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     if ok { ret(c, a) } else { fail(c, libc::EINVAL) }
     Ok(())
 }
+/// dyld has mapped, fixed up and bound every image and runs initializers next: a launch that restored no snapshot
+/// saves one here (dsnap.rs)
+fn h_before_initializers(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
+    if let Some(to) = c.data_mut().sys.dyld_snapshot.take() {
+        crate::dsnap::record(c.data(), &to);
+    }
+    Ok(())
+}
 fn h_munmap(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let Some((a, len)) = vm_range(x(c, 0), x(c, 1)).filter(|(_, n)| *n != 0) else {
         fail(c, libc::EINVAL); return Ok(());
@@ -2201,7 +2212,7 @@ pub const DYLD_HELPERS: &[(&str, Handler)] = &[
     ("mach_port_construct", crate::mach::h_construct), ("mach_port_destruct", crate::mach::h_destruct),
     ("fstat$INODE64", h_fstat), ("vm_copy", h_vm_copy),
     ("task_dyld_process_info_notify_get", h_notify_get), ("fsgetpath", h_enosys), ("getattrlistbulk", h_enosys),
-    ("getattrlist", h_enosys), ("getfsstat$INODE64", h_zero), ("notifyMonitorOfDyldBeforeInitializers", h_noop),
+    ("getattrlist", h_enosys), ("getfsstat$INODE64", h_zero), ("notifyMonitorOfDyldBeforeInitializers", h_before_initializers),
     ("sysctlbyname", h_sysctlbyname),
 ];
 

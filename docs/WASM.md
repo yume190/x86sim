@@ -358,7 +358,32 @@ depends on ~1,430 images, many of them frameworks outside the shared cache (Spri
 which dyld maps, fixes up and binds at every launch; dyld_sim keeps no launch closure. Loading and binding
 SpringBoard.framework's closure up to the first add-image notification: native 4.15 s, a64sim 51.3 s (12.4x, the
 ordinary translation cost, not a pathology). Faster execution shrinks it in proportion; skipping it needs the
-post-launch state saved and restored (a per-executable dyld snapshot, or a whole boot snapshot).
+post-launch state saved and restored.
+
+**Dyld launch snapshots [measured, warm, standard 33 jobs] (`tools/a64sim/src/dsnap.rs`).** At dyld_sim's
+`notifyMonitorOfDyldBeforeInitializers` helper every image is mapped, fixed up and bound and no initializer has run:
+the process is one thread with no open descriptors and no Mach names beyond those every task starts with, so its
+state is guest memory plus the CpuState. a64sim saves it there (the VM map, each range's host backing: a private
+file mapping at an offset or anonymous memory, and the pages that differ from that backing; SpringBoard: 10 MB) under
+a SHA-256 of the launch's inputs (a64sim's and the executable's size/mtime/inode, dyld_sim, the stub dylibs, argv,
+environment, apple strings) and checks every mapped file's size/mtime/inode on load. The next launch with that key
+maps it back and resumes dyld where the helper returns; initializers and `main` run as usual. Three variables change
+at every boot or launch but are not read by dyld (`SIMULATOR_BOOT_TIME`, `XPC_SIMULATOR_HOLDING_TANK_HACK`, an app's
+`XPC_SERVICE_NAME`): the key takes only their page count, and the restored process gets this launch's strings written
+over the saved ones. Two pitfalls: `proc_regionfilename` reports the next file-backed entry for anonymous memory
+(PROC_PIDREGIONPATHINFO with the entry's own address is used), and the host's offset of a written copy-on-write
+entry is its private copy's, not the file's (the guest region's offset is used). `A64SIM_DYLD_SNAPSHOT=0` turns it
+off; the directory is capped at `A64SIM_DYLD_SNAPSHOT_MB` (default 2048) least recently used first.
+
+| warm boot, same cache | home | SpringBoard dyld launch |
+|---|---|---|
+| recording snapshots (56) | 124.5 s | 56.6 s |
+| restoring | 62.3 s | 1.3 s |
+| restoring, again | 58.3 s | 1.3 s |
+
+The restored boot's home screen matches the unsnapshotted one. Each boot still records two new snapshots: app
+`xpcproxy_sim` launches carry the instance tag in argv (~0.5 s each). The suite passes with every program restored
+from a snapshot.
 
 **Compile cost [measured, Apple M3 Max, 2026-12-01].** Compiling is what makes a64sim slow, not running the code: a
 cold SpringBoard boot spent 215 s of its 253 s CPU in Cranelift (76,095 batches). On the same 78,744 blocks of real

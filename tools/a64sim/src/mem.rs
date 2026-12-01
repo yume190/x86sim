@@ -153,6 +153,17 @@ impl Regions {
         self.coalesce(start);
     }
 
+    /// every entry, in address order (dyld launch snapshots save them)
+    pub fn entries(&self) -> Vec<(u64, Region)> {
+        self.entries.iter().map(|(&start, &region)| (start, region)).collect()
+    }
+
+    /// a new anonymous object of this task's namespace (what map gives an object-less region)
+    pub fn fresh_object(&mut self) -> u128 {
+        self.next_object += 1;
+        (1u128 << 127) | self.next_object as u128
+    }
+
     fn joins(&self, start: u64, left: &Region, right: &Region) -> bool {
         left.same_attributes(right) && if left.object == right.object {
             left.offset + left.end - start == right.offset
@@ -240,7 +251,8 @@ impl Drop for Regions {
 }
 
 pub struct Arena {
-    next: u64,
+    /// where the next reserve starts looking (a dyld launch snapshot saves and restores it)
+    pub next: u64,
     pub regions: Regions,
 }
 impl Arena {

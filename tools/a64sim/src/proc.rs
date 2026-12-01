@@ -225,7 +225,8 @@ fn run_image(s: &mut Start) -> Result<i32> {
     let sys = Sys {
         mem: Mem { base: std::ptr::null_mut() }, arena: Arena::new(), thunks: Vec::new(), missing_logged: HashSet::new(),
         self_: 0, tsd: 0, errno: 0, stub_files: HashMap::new(), stub_fds: HashMap::new(),
-        fds: std::mem::take(&mut s.fds), image_infos: 0, stack_top: 0, stack_size: 8 << 20, trace, echo, next_port: 0x1003,
+        fds: std::mem::take(&mut s.fds), image_infos: 0, stack_top: 0, stack_size: 8 << 20, trace, echo,
+        next_port: crate::dsnap::FIRST_PORT, dyld_snapshot: None,
         th: Default::default(), kq: Default::default(), task: s.task, bell: kernel::bell(s.task), spawn: Default::default(),
         io: Default::default(),
     };
@@ -418,9 +419,42 @@ fn run_image(s: &mut Start) -> Result<i32> {
         bell.wait(None);
     }
 
+    // ---- a dyld launch snapshot of the same inputs replaces _dyld_sim_prepare's mapping and binding (dsnap.rs).
+    // Variables that change at every boot or launch but that dyld does not read count only by their size (each
+    // string has pages of its own, so the layout is the same); the restored process gets this launch's strings.
+    let keyed_env: Vec<String> = env.iter().map(|e| {
+        let name = e.split('=').next().unwrap_or("");
+        if crate::dsnap::VOLATILE_ENV.contains(&name) {
+            format!("{name}= {} pages", (e.len() as u64 + 1).div_ceil(mem::PAGE))
+        } else {
+            e.clone()
+        }
+    }).collect();
+    let mut inputs: Vec<&str> = vec![root, &dyld_path];
+    inputs.extend(argv.iter().chain(&keyed_env).chain(&apple).map(String::as_str));
+    let mut stubs: Vec<&str> = h.sys.stub_files.values().map(String::as_str).collect();
+    stubs.sort();
+    inputs.extend(stubs);
+    let snapshot_path = crate::dsnap::path(&exe, &inputs);
+    let snapshot = snapshot_path.as_deref().and_then(crate::dsnap::load);
+    if snapshot.is_none() { h.sys.dyld_snapshot = snapshot_path; }
+    let strings: Vec<(u64, &str)> = argv.iter().zip(&words[2..]).chain(env.iter().zip(&words[env_at..]))
+        .chain(apple.iter().zip(&words[apple_at..])).map(|(st, &at)| (at, st.as_str())).collect();
+
     // ---- _dyld_sim_prepare(argc, argv, envp, apple, mainExecutableMH, dyldMH, dyldSlide, helpers, &glue) -> main
     let result = (|| -> Result<i32> {
-        let main_fn = vm::call_guest(&mut store, dyld_entry, &[argc, gargv, genvp, gapple, main_mh, dyld_mh, slide, vt, glue])?;
+        let main_fn = match &snapshot {
+            Some(snapshot) => {
+                let before = crate::dsnap::apply(&mut store, snapshot)?;
+                for &(at, st) in &strings {
+                    mem.bytes(at, mem::page_up(st.len() as u64 + 1) as usize).fill(0);
+                    mem.write(at, st.as_bytes());
+                }
+                if trace { eprintln!("a64sim: pid {}: dyld snapshot restored", s.task); }
+                vm::resume_guest(&mut store, &before)?
+            }
+            None => vm::call_guest(&mut store, dyld_entry, &[argc, gargv, genvp, gapple, main_mh, dyld_mh, slide, vt, glue])?,
+        };
         if trace {
             eprintln!("a64sim: pid {}: dyld_sim prepared; main at {main_fn:#x}", s.task);
         }

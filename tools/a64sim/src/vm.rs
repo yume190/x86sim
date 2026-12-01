@@ -532,6 +532,20 @@ pub fn call_guest(cx: &mut impl AsContextMut<Data = Host>, pc: u64, args: &[u64]
     Ok(x0)
 }
 
+/// continues a guest call whose CpuState was restored (a dyld launch snapshot, dsnap.rs) until it returns to EXIT_PC
+/// and returns x0; `before` is the CpuState to leave behind, as call_guest restores its caller's
+pub fn resume_guest(cx: &mut impl AsContextMut<Data = Host>, before: &[u8]) -> Result<u64> {
+    cx.as_context_mut().data_mut().depth += 1;
+    let r = run_until(cx, EXIT_PC);
+    let mut ctx = cx.as_context_mut();
+    let h = ctx.data_mut();
+    h.depth -= 1;
+    r?;
+    let x0 = h.x(0);
+    h.mem.bytes(STATE, STATE_SIZE).copy_from_slice(before);
+    Ok(x0)
+}
+
 /// the runtime module's helpers ("rt": umulh .. bswap64), which every batch imports instead of compiling its own:
 /// compiled once per engine, instantiated once per process
 pub fn link_runtime(store: &mut Store<Host>, linker: &mut Linker<Host>) -> Result<()> {

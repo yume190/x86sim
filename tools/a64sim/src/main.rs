@@ -7,9 +7,11 @@
 //!   a64sim --root <iOS RuntimeRoot> [--device <dir>] [--simhost] [--trace] <executable> [args...]
 //!   --simhost: the program's bootstrap port is CoreSimulator's (launchd_sim's handshake, mach.rs Service::SimHost)
 //!   A64SIM_STATS=1: translation statistics at exit; A64SIM_PROCS=1: every posix_spawn
-//!   $A64SIM_CACHE_DIR (default ~/.cache/a64sim): translations and mmap-ready compiled batch modules (xcache.rs);
-//!   A64SIM_CACHE=0 disables all caches; A64SIM_MODULE_CACHE=0 disables compiled-module disk storage
+//!   $A64SIM_CACHE_DIR (default ~/.cache/a64sim): translations and mmap-ready compiled batch modules (xcache.rs),
+//!   dyld launch snapshots (dsnap.rs); A64SIM_CACHE=0 disables all caches; A64SIM_MODULE_CACHE=0 disables
+//!   compiled-module disk storage; A64SIM_DYLD_SNAPSHOT=0 disables dyld snapshots (A64SIM_DYLD_SNAPSHOT_MB: their cap)
 
+mod dsnap;
 mod kernel;
 mod kq;
 mod cg;
