@@ -450,7 +450,9 @@ pub(crate) fn wake(h: &mut Host, w: Wait, n: usize) -> usize {
         if let Status::Blocked(bw, _) = t.status {
             if bw == w {
                 t.status = Status::Runnable;
-                t.woken = true;
+                // Unfair-lock retries only recheck the owner, and may finish in a guest fast stub.
+                // Do not leave a wake token that an unrelated later host wait could consume.
+                t.woken = !matches!(w, Wait::UnfairLock(_));
                 if crate::kernel::WAITGRAPH.is_some() {
                     crate::kernel::note_done(h.sys.task, i);
                 }
@@ -513,7 +515,7 @@ fn describe_wait(h: &Host, w: Wait) -> String {
         }
         Wait::RwLock(a) => format!("rwlock addr={a:#x} writer_at_block={} readers={}", owner(h.mem.r32(a + 8)), h.mem.r32(a + 12)),
         Wait::UnfairLock(a) => {
-            let port = h.mem.r32(a);
+            let port = h.mem.r32(a) & !UNFAIR_WAITERS;
             let thread = h.sys.th.list.iter().position(|t| t.port == port);
             format!("unfair lock addr={a:#x} owner_port_at_block={port:#x} owner_thread={thread:?}")
         }
@@ -1040,26 +1042,45 @@ fn h_rwlock(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
 
 // ---- os_unfair_lock (libplatform): the lock word holds the owner's thread port --------------------------------------
 
+// Guest CAS stubs use an unmarked owner port. Mark before blocking so a guest unlock must enter the host.
+// A released lock keeps the marker until an acquirer checks the remaining host waiters, even after barging.
+const UNFAIR_WAITERS: u32 = 1 << 31;
+
+fn unfair_take(h: &Host, l: u64, owner: u32) {
+    let waiters = if h.sys.th.lock_waiters.contains_key(&Wait::UnfairLock(l)) { UNFAIR_WAITERS } else { 0 };
+    h.mem.w32(l, owner | waiters);
+}
+
+fn unfair_release(h: &mut Host, l: u64) {
+    let waiters = if h.sys.th.lock_waiters.contains_key(&Wait::UnfairLock(l)) { UNFAIR_WAITERS } else { 0 };
+    h.mem.w32(l, waiters);
+    wake_lock(h, Wait::UnfairLock(l), 1);
+}
+
+fn unfair_block(c: &mut Caller<'_, Host>, l: u64) {
+    mem(c).w32(l, mem(c).r32(l) | UNFAIR_WAITERS);
+    block(c, Wait::UnfairLock(l), None);
+}
+
 fn h_unfair_acquire(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let l = x(c, 0);
     let (m, me) = (mem(c), c.data().sys.th.list[cur(c)].port);
-    let held = m.r32(l);
+    let held = m.r32(l) & !UNFAIR_WAITERS;
     if c.data().sys.th.list[cur(c)].woken { take_wake(c); }
     if held == 0 {
-        m.w32(l, me);
+        unfair_take(c.data(), l, me);
         ret(c, 0);
     } else if held == me {
         bail!("unfair lock at lr {:#x}: lock {l:#x} already held by this thread (deadlock)", x(c, 30));
     } else {
-        block(c, Wait::UnfairLock(l), None);
+        unfair_block(c, l);
     }
     Ok(())
 }
 
 fn h_unfair_release(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let l = x(c, 0);
-    mem(c).w32(l, 0);
-    wake_lock(c.data_mut(), Wait::UnfairLock(l), 1);
+    unfair_release(c.data_mut(), l);
     ret(c, 0);
     Ok(())
 }
@@ -1070,7 +1091,7 @@ fn h_unfair_lock(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
         name.contains("trylock"), name.contains("assert"), name.contains("no_tsd"));
     let l = x(c, 0);
     let (m, me) = (mem(c), c.data().sys.th.list[cur(c)].port);
-    let held = m.r32(l);
+    let held = m.r32(l) & !UNFAIR_WAITERS;
     take_wake(c);
     if recursive {  // { os_unfair_lock lock; uint32_t count }
         let count = m.r32(l + 4);
@@ -1078,39 +1099,37 @@ fn h_unfair_lock(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
             if count > 0 {
                 m.w32(l + 4, count - 1);
             } else {
-                m.w32(l, 0);
-                wake_lock(c.data_mut(), Wait::UnfairLock(l), 1);
+                unfair_release(c.data_mut(), l);
             }
             ret(c, 1);
         } else if held == me {
             m.w32(l + 4, count + 1);
             ret(c, 1);
         } else if held == 0 {
-            m.w32(l, me);
+            unfair_take(c.data(), l, me);
             ret(c, 1);
         } else if trylock {
             ret(c, 0);
         } else {
-            block(c, Wait::UnfairLock(l), None);
+            unfair_block(c, l);
         }
     } else if unlock {
-        m.w32(l, 0);
-        wake_lock(c.data_mut(), Wait::UnfairLock(l), 1);
+        unfair_release(c.data_mut(), l);
         ret(c, 0);
     } else if trylock {
         if held == 0 {
-            m.w32(l, me);
+            unfair_take(c.data(), l, me);
         }
         ret(c, (held == 0) as u64);
     } else if assert {
         ret(c, 0);
     } else if held == 0 {
-        m.w32(l, if no_tsd { x(c, 2) as u32 } else { me });
+        unfair_take(c.data(), l, if no_tsd { x(c, 2) as u32 } else { me });
         ret(c, 0);
     } else if held == me {
         bail!("{} at lr {:#x}: lock {l:#x} already held by this thread (deadlock)", c.data().sys.thunks[i as usize].name, x(c, 30));
     } else {
-        block(c, Wait::UnfairLock(l), None);
+        unfair_block(c, l);
     }
     Ok(())
 }

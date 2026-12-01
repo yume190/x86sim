@@ -330,10 +330,38 @@ impl Cache {
 
 // ---- stub dylibs ---------------------------------------------------------------------------------------------------
 
-/// Pure libpthread helpers use the current thread's guest TSD directly. Every body is followed by the
-/// original svc/ret pair; bounds checks and unsupported QoS values branch to that unchanged fallback.
+/// Guest helpers use the current thread's TSD and lock word directly. Every body is followed by the
+/// original svc/ret pair; contention, bounds checks and unsupported QoS values take that fallback.
 fn fast_stub(name: &str) -> &'static [u32] {
     match name.trim_start_matches('_') {
+        "os_unfair_lock_lock" | "os_unfair_lock_lock_with_options" | "os_nospin_lock_lock" => &[
+            0xd53bd069, // mrs x9, tpidrro_el0
+            0xb940192a, // ldr w10, [x9, #24]: owner port
+            0x5280000b, // mov w11, #0
+            0x88ebfc0a, // casal w11, w10, [x0]: publish the owner atomically
+            0x3500006b, // cbnz w11, fallback (held or contended)
+            0x52800000, // mov w0, #0
+            0xd65f03c0, // ret
+        ],
+        "os_unfair_lock_unlock" | "os_nospin_lock_unlock" => &[
+            0xd53bd069, // mrs x9, tpidrro_el0
+            0xb940192a, // ldr w10, [x9, #24]: owner port, without UNFAIR_WAITERS
+            0x2a0a03eb, // mov w11, w10
+            0x88abfc1f, // casl w11, wzr, [x0]: only an uncontended owner can release here
+            0x6b0a017f, // cmp w11, w10
+            0x54000061, // b.ne fallback (host must wake any blocked waiter)
+            0x52800000, // mov w0, #0
+            0xd65f03c0, // ret
+        ],
+        "os_unfair_lock_trylock" => &[
+            0xd53bd069, // mrs x9, tpidrro_el0
+            0xb940192a, // ldr w10, [x9, #24]
+            0x5280000b, // mov w11, #0
+            0x88ebfc0a, // casal w11, w10, [x0]
+            0x3500006b, // cbnz w11, fallback (including pending host waiters)
+            0x52800020, // mov w0, #1
+            0xd65f03c0, // ret
+        ],
         "pthread_getspecific" => &[
             0xf10c001f, // cmp x0, #768
             0x54000082, // b.hs fallback
