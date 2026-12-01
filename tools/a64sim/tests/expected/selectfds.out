@@ -1,0 +1,6 @@
+pipe above FD_SETSIZE: 1
+empty pipe: select=1 read5=0 write6=1
+after write: select=1 read5=1
+drained: select=0 read5=0
+writer closed: select=1 read5=1
+closed fd: select=-1 errno=EBADF
