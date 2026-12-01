@@ -105,6 +105,8 @@ struct Emitter {
     std::unordered_map<uint8_t, std::vector<uint32_t>> pool;      // ValType -> free locals
     std::vector<std::pair<ValType, uint32_t>> temps;               // this instruction's temporaries
     std::unordered_map<const IR::Inst *, size_t> uses_left;
+    struct CheckedAddr { IR::Value value; uint32_t size; };
+    std::vector<CheckedAddr> checked_addrs;
     Fusion *fusion = nullptr;
     uint32_t terminal_depth = 0;  // Wasm if labels between this terminal and the function-entry loop
     uint64_t block_pc = 0;
@@ -176,12 +178,36 @@ struct Emitter {
     void st_load64(uint32_t off) { a0(); c.i64_load(L.state + off); }
     void st_store64_imm(uint32_t off, uint64_t v) { a0(); c.i64c(int64_t(v)); c.i64_store(L.state + off); }
 
+    // The frontend repeats address arithmetic for an LDR/STR pair. Only look through pure integer operations:
+    // separate register reads or memory loads must keep their distinct SSA identities.
+    static bool same_addr(const IR::Value &a, const IR::Value &b, unsigned depth = 4) {
+        if (a.GetType() != b.GetType() || a.IsImmediate() != b.IsImmediate()) return false;
+        if (a.IsImmediate()) return a.GetImmediateAsU64() == b.GetImmediateAsU64();
+        const auto *x = a.GetInst(), *y = b.GetInst();
+        if (x == y) return true;
+        if (!depth || x->GetOpcode() != y->GetOpcode()) return false;
+        switch (x->GetOpcode()) {
+        case Op::Add64: case Op::And64: case Op::LogicalShiftLeft64: case Op::ZeroExtendWordToLong:
+            for (size_t k = 0; k < x->NumArgs(); ++k)
+                if (!same_addr(x->GetArg(k), y->GetArg(k), depth - 1)) return false;
+            return true;
+        default: return false;
+        }
+    }
     // ---- guest address -> linear address on the stack (i32, or i64 in dynamic mode); the access then uses the memarg
     // offset L.guest_offset()
     void guest_addr(const IR::Value &addr, uint32_t size) {
+        // Reuse window proofs only when the linear address is the guest address. Relocated commpage accesses
+        // must still run their address conversion on every use.
+        const bool reusable = L.m64 && opt.checked_memory && abi::dyn::kCommpageAt == abi::dyn::kCommpage &&
+                              !addr.IsImmediate();
         push(addr);
         c.i64c(int64_t(abi::kTbiMask));
         c.op(op::i64_and);
+        if (reusable) {
+            for (const auto &a : checked_addrs)
+                if (a.size >= size && same_addr(a.value, addr)) return;
+        }
         if (L.m64) {  // identity: only the window check
             if (!opt.checked_memory) return;
             const uint32_t t = local(I64);
@@ -196,16 +222,18 @@ struct Emitter {
                 c.i64c(int64_t(abi::dyn::kCommpageSize - size)); c.op(op::i64_gt_u);
                 c.if_();
                 if (block_pc) st_store64_imm(abi::kPC, block_pc);
-                c.i32c(kMsgFault); push(addr); c.call(F.die); c.end();
+                c.i32c(kMsgFault); push(addr); c.call(F.die); c.unreachable(); c.end();
                 c.get(t); c.i64c(int64_t(abi::dyn::kCommpage - abi::dyn::kCommpageAt)); c.op(op::i64_sub); c.set(t);
             } else {
                 if (block_pc) st_store64_imm(abi::kPC, block_pc);
                 c.i32c(kMsgFault);
                 push(addr);
                 c.call(F.die);
+                c.unreachable();
             }
             c.end();
             c.get(t);
+            if (reusable) checked_addrs.push_back({addr, size});
             return;
         }
         c.i64c(int64_t(L.lo));
@@ -573,7 +601,9 @@ struct Emitter {
             c.i32c(1); c.set(r);
             a0(); c.i64_load(L.state + abi::kMonitor); push(A(1)); c.op(op::i64_eq);
             c.if_();
+            const size_t checked = checked_addrs.size();
             store(i, sz.at(o));
+            checked_addrs.resize(checked);  // This conditional store cannot establish a dominating check.
             c.i32c(0); c.set(r);
             c.end();
             monitor_clear();
