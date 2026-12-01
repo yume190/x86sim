@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #define TASK mach_task_self()
+#define CHECK(e) do { if (!(e)) { fprintf(stderr, "line %d: %s\n", __LINE__, #e); exit(1); } } while (0)
 
 typedef struct {
     mach_msg_header_t h;
@@ -77,6 +78,61 @@ static void *rpc_server(void *arg) {
         return NULL;
     send_simple(r.h.msgh_remote_port, MACH_MSG_TYPE_MOVE_SEND_ONCE, MACH_PORT_NULL, 0, r.h.msgh_id + 100, "pong");
     return NULL;
+}
+
+// CFRunLoop shares a wake-up port between mode portsets: insert must not behave like move.
+static void shared_port_sets(void) {
+    mach_port_t p = port_with_send(), a, b, c;
+    CHECK(mach_port_allocate(TASK, MACH_PORT_RIGHT_PORT_SET, &a) == KERN_SUCCESS);
+    CHECK(mach_port_allocate(TASK, MACH_PORT_RIGHT_PORT_SET, &b) == KERN_SUCCESS);
+    CHECK(mach_port_allocate(TASK, MACH_PORT_RIGHT_PORT_SET, &c) == KERN_SUCCESS);
+    CHECK(mach_port_insert_member(TASK, p, a) == KERN_SUCCESS);
+    CHECK(mach_port_insert_member(TASK, p, b) == KERN_SUCCESS);
+    kern_return_t duplicate = mach_port_insert_member(TASK, p, a);
+    CHECK(duplicate == KERN_ALREADY_IN_SET);
+    simple_rcv_t r;
+    CHECK(send_simple(p, MACH_MSG_TYPE_COPY_SEND, MACH_PORT_NULL, 0, 901, "a") == KERN_SUCCESS);
+    CHECK(receive(a, &r, sizeof r, MACH_RCV_TIMEOUT, 0) == KERN_SUCCESS);
+    int first = r.h.msgh_id;
+    CHECK(first == 901 && r.h.msgh_local_port == p);
+    CHECK(send_simple(p, MACH_MSG_TYPE_COPY_SEND, MACH_PORT_NULL, 0, 902, "b") == KERN_SUCCESS);
+    CHECK(receive(b, &r, sizeof r, MACH_RCV_TIMEOUT, 0) == KERN_SUCCESS);
+    int second = r.h.msgh_id;
+    CHECK(second == 902 && r.h.msgh_local_port == p);
+    CHECK(mach_port_extract_member(TASK, p, a) == KERN_SUCCESS);
+    kern_return_t missing = mach_port_extract_member(TASK, p, a);
+    CHECK(missing == KERN_NOT_IN_SET);
+    CHECK(send_simple(p, MACH_MSG_TYPE_COPY_SEND, MACH_PORT_NULL, 0, 903, "remaining") == KERN_SUCCESS);
+    CHECK(receive(a, &r, sizeof r, MACH_RCV_TIMEOUT, 0) == MACH_RCV_TIMED_OUT);
+    CHECK(receive(b, &r, sizeof r, MACH_RCV_TIMEOUT, 0) == KERN_SUCCESS);
+    int remaining = r.h.msgh_id;
+    CHECK(remaining == 903);
+    CHECK(mach_port_insert_member(TASK, p, a) == KERN_SUCCESS);
+    CHECK(mach_port_mod_refs(TASK, a, MACH_PORT_RIGHT_PORT_SET, -1) == KERN_SUCCESS);
+    CHECK(send_simple(p, MACH_MSG_TYPE_COPY_SEND, MACH_PORT_NULL, 0, 904, "survives") == KERN_SUCCESS);
+    CHECK(receive(b, &r, sizeof r, MACH_RCV_TIMEOUT, 0) == KERN_SUCCESS);
+    int survives = r.h.msgh_id;
+    CHECK(survives == 904);
+    CHECK(mach_port_allocate(TASK, MACH_PORT_RIGHT_PORT_SET, &a) == KERN_SUCCESS);
+    CHECK(mach_port_insert_member(TASK, p, a) == KERN_SUCCESS);
+    CHECK(mach_port_move_member(TASK, p, c) == KERN_SUCCESS);
+    CHECK(send_simple(p, MACH_MSG_TYPE_COPY_SEND, MACH_PORT_NULL, 0, 905, "moved") == KERN_SUCCESS);
+    CHECK(receive(a, &r, sizeof r, MACH_RCV_TIMEOUT, 0) == MACH_RCV_TIMED_OUT);
+    CHECK(receive(b, &r, sizeof r, MACH_RCV_TIMEOUT, 0) == MACH_RCV_TIMED_OUT);
+    CHECK(receive(c, &r, sizeof r, MACH_RCV_TIMEOUT, 0) == KERN_SUCCESS);
+    int moved = r.h.msgh_id;
+    CHECK(moved == 905);
+    CHECK(mach_port_move_member(TASK, p, MACH_PORT_NULL) == KERN_SUCCESS);
+    CHECK(send_simple(p, MACH_MSG_TYPE_COPY_SEND, MACH_PORT_NULL, 0, 906, "detached") == KERN_SUCCESS);
+    CHECK(receive(c, &r, sizeof r, MACH_RCV_TIMEOUT, 0) == MACH_RCV_TIMED_OUT);
+    CHECK(receive(p, &r, sizeof r, MACH_RCV_TIMEOUT, 0) == KERN_SUCCESS);
+    CHECK(r.h.msgh_id == 906);
+    printf("port sets shared: duplicate=%d first=%d second=%d missing=%d remaining=%d\n", duplicate, first, second, missing, remaining);
+    printf("port sets lifetime: survives=%d moved=%d detached=%d\n", survives, moved, r.h.msgh_id);
+    CHECK(mach_port_mod_refs(TASK, a, MACH_PORT_RIGHT_PORT_SET, -1) == KERN_SUCCESS);
+    CHECK(mach_port_mod_refs(TASK, b, MACH_PORT_RIGHT_PORT_SET, -1) == KERN_SUCCESS);
+    CHECK(mach_port_mod_refs(TASK, c, MACH_PORT_RIGHT_PORT_SET, -1) == KERN_SUCCESS);
+    CHECK(mach_port_destruct(TASK, p, -1, 0) == KERN_SUCCESS);
 }
 
 int main(void) {
@@ -183,6 +239,7 @@ int main(void) {
     kr |= receive(set, &s2, sizeof s2, 0, 0);
     printf("port set: kr=%d first=%d from_b=%d second=%d from_a=%d\n", kr, s1.h.msgh_id, s1.h.msgh_local_port == b, s2.h.msgh_id,
            s2.h.msgh_local_port == a);
+    shared_port_sets();
 
     // 8. a thread blocked in a receive gets a message sent later
     mach_port_t t = port_with_send();

@@ -470,6 +470,14 @@ built for Mac comparison; Linux execution is unavailable here, and the existing 
 the shared header. The new integrated interaction run has not yet verified app launch/Home. The successful home boot artifacts are in
 `tools/a64sim/target/work/renderbox-vm-boot-qnq0ai1q/` (`frame.png`, `command.json`, `result.json`, `stderr.log`).
 
+The next input investigation found a Mach port-set defect: `mach_port_insert_member` removed every previous
+membership, behaving like `mach_port_move_member`. CFRunLoop inserts the same wake-up port into each mode's set,
+so creating another mode could strand an earlier mode's wake-up messages. Ports now retain multiple memberships;
+extract removes only the named membership, destroying one set preserves the others, and move replaces all of them.
+The bounded `mach` regression verifies message delivery through both sets, duplicate/missing membership errors,
+set destruction and moving/detaching against the Native implementation. App launch/Home still requires an integrated
+interaction check; the queued-message observations alone do not prove that HID reached SpringBoard.
+
 Build and run (macOS arm64). The runtime is the one `runtime-fetch.py` downloads, as in x86Sim (no Mac, no Apple
 ID; needs `ipsw` and 7-Zip). The suite passes on it (42/42, iOS 27.2 24B8117); with 26 checks it passed the same on
 the runtime Xcode installs:

@@ -6,6 +6,8 @@ complex: kr=0 id=42 complex=1 count=3 port_same=1 disp=17 ool_size=100000 ool_ok
 no senders: kr=0 id=70 mscount=1 prev_null=1
 dead name: kr=0 sot=18 id=72 names_so=1 dead=1
 port set: kr=0 first=71 from_b=1 second=72 from_a=1
+port sets shared: duplicate=11 first=901 second=902 missing=12 remaining=903
+port sets lifetime: survives=904 moved=905 detached=906
 blocked receive: 88
 dispatch source: wait=0 id=99
 rpc: kr=0 id=600 data=pong

@@ -40,6 +40,7 @@ const RIGHT_DEAD_NAME: u32 = 4;
 
 const KERN_SUCCESS: u64 = 0;
 const KERN_INVALID_ARGUMENT: u64 = 4;
+const KERN_ALREADY_IN_SET: u64 = 11;
 const KERN_NOT_IN_SET: u64 = 12;
 const KERN_NAME_EXISTS: u64 = 13;
 const KERN_INVALID_NAME: u64 = 15;
@@ -123,7 +124,8 @@ struct Port {
     destroying: bool,
     reclaimed: bool,
     q: VecDeque<Msg>,
-    set: Option<usize>,
+    /// A receive right can belong to several CFRunLoop mode port sets at once.
+    sets: smallvec::SmallVec<[usize; 1]>,
     /// the receive right's name in `receiver`'s space (None while it travels in a message)
     recv_name: Option<u32>,
     receiver: Task,
@@ -479,7 +481,7 @@ impl Mach {
             MOVE_RECEIVE if e.recv => {
                 e.recv = false;
                 self.ports[p].recv_name = None;
-                self.leave_set(p);
+                self.leave_sets(p);
                 Right::Receive
             }
             COPY_SEND if e.send > 0 => {
@@ -632,8 +634,8 @@ impl Mach {
             Right::Receive => unreachable!(),
         }
     }
-    fn leave_set(&mut self, p: PortId) {
-        if let Some(s) = self.ports[p].set.take() {
+    fn leave_sets(&mut self, p: PortId) {
+        for s in self.ports[p].sets.drain(..) {
             if let Some(Some(m)) = self.sets.get_mut(s) {
                 m.retain(|&q| q != p);
             }
@@ -648,7 +650,7 @@ impl Mach {
         if self.ports[p].timer.is_some() { self.set_timer(p, 0); }
         self.ports[p].alive = false;
         self.ports[p].destroying = true;
-        self.leave_set(p);
+        self.leave_sets(p);
         if self.ports[p].recv_name.take().is_some() && !self.rung.contains(&self.ports[p].receiver) {
             self.rung.push(self.ports[p].receiver);
         }
@@ -783,7 +785,7 @@ impl Mach {
                 format!("{:#x}(from pid {})", m.bytes.get(20..24).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())), m.sender)
             }).collect();
             let owner = if let Some(name) = p.recv_name { format!("receiver pid {} name {name:#x}", p.receiver) } else { "no receiver (in transit or dead)".into() };
-            format!("port {i} {owner} set {:?}: {} messages, ids {}", p.set, p.q.len(), ids.join(" "))
+            format!("port {i} {owner} sets {:?}: {} messages, ids {}", p.sets, p.q.len(), ids.join(" "))
         })).collect()
     }
     pub fn traffic_snapshot(&self) -> Vec<((Task, Task, u32), MessageTraffic)> {
@@ -1714,7 +1716,7 @@ fn mod_refs(mm: &mut Mach, n: u32, right: u32, delta: i64) -> u64 {
             Some(s) => {
                 if delta < 0 {
                     for p in mm.sets[s].take().unwrap_or_default() {
-                        mm.ports[p].set = None;
+                        mm.ports[p].sets.retain(|set| *set != s);
                     }
                     e.set = None;
                     mm.put(n, e);
@@ -1832,6 +1834,12 @@ fn h_member(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
         ret(c, KERN_INVALID_RIGHT);
         return Ok(());
     };
+    let insert = name.contains("insert_member");
+    let extract = name.contains("extract_member");
+    if set == 0 && (insert || extract) {
+        ret(c, KERN_INVALID_RIGHT);
+        return Ok(());
+    }
     let s = if set == 0 { None } else {
         match mm.entry(set).and_then(|e| e.set) {
             Some(s) => Some(s),
@@ -1841,17 +1849,22 @@ fn h_member(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
             }
         }
     };
-    let r = if name.contains("extract_member") {
-        if mm.ports[p].set.is_some() && mm.ports[p].set == s {
-            mm.leave_set(p);
+    let r = if extract {
+        if let Some(s) = s.filter(|s| mm.ports[p].sets.contains(s)) {
+            mm.ports[p].sets.retain(|set| *set != s);
+            mm.sets[s].as_mut().unwrap().retain(|&q| q != p);
             KERN_SUCCESS
         } else {
             KERN_NOT_IN_SET
         }
+    } else if insert && s.is_some_and(|s| mm.ports[p].sets.contains(&s)) {
+        KERN_ALREADY_IN_SET
+    } else if s.is_none() && mm.ports[p].sets.is_empty() {
+        KERN_NOT_IN_SET
     } else {
-        mm.leave_set(p);
+        if !insert { mm.leave_sets(p); }
         if let Some(s) = s {
-            mm.ports[p].set = Some(s);
+            mm.ports[p].sets.push(s);
             mm.sets[s].get_or_insert_with(Vec::new).push(p);
         }
         KERN_SUCCESS
@@ -1959,7 +1972,7 @@ fn h_get_attributes(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     };
     let port = &mm.ports[p];
     // mach_port_status_t: pset, seqno, mscount, qlimit, msgcount, sorights, srights, pdrequest, nsrequest, flags
-    let status = [port.set.map_or(0, |_| 1), port.seqno, port.mscount, port.qlimit, port.q.len() as u32, port.sonces,
+    let status = [(!port.sets.is_empty()) as u32, port.seqno, port.mscount, port.qlimit, port.q.len() as u32, port.sonces,
                   (port.sends > 0) as u32, 0, port.nsreq.is_some() as u32, 0];
     let words: Vec<u32> = match flavor {
         1 => vec![port.qlimit],              // MACH_PORT_LIMITS_INFO
