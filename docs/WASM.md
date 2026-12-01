@@ -311,17 +311,40 @@ flowchart TD
 
 **Caches.** Both in `$A64SIM_CACHE_DIR` (default `~/.cache/a64sim`; `A64SIM_CACHE=0` turns both off):
 
-- `translations/` (`tools/a64sim/src/xcache.rs`): a batch's translation depends only on the instruction words the
-  translator read, on its lookups of already translated pcs (and their table indices), on the table base, the
-  batch settings and the translator build. a64sim records the reads and lookups with the result; a later run
-  needing a batch at the same pc and table base re-reads those words and repeats those lookups, and reuses the
-  module when all agree. A hit is exactly what a fresh translation would give; changed guest code misses (measured:
-  hello rebuilt with another string and exit status re-translated 1 of 624 batches and printed the new text). The
-  directory is per translator build (an FNV hash of the two static libraries `build.rs` links), with separate batch,
-  checked-access and fusion settings below it. Stale build directories are renamed aside and removed on a background
-  thread: synchronous removal of a large cache previously stalled startup. hello: 10 MB.
+- `translations/` (`tools/a64sim/src/xcache.rs`): a batch's wasm depends only on the instruction words the
+  translator read, the batch settings and the translator build. The module has no table position in it (it imports
+  its offset as `env.table_base`) and no other batch's table index (branches out of the batch go through the pc
+  hash table), and a batch is the part of its function reachable from its pc, not followed into callees. a64sim
+  records the words with the result; any process or later run needing the batch at that pc re-reads them and reuses
+  the module when all agree. Changed guest code misses (measured: hello rebuilt with another string and exit status
+  re-translated 1 of 624 batches and printed the new text). The directory is per translator build (an FNV hash of the
+  static libraries `build.rs` links), with separate batch, checked-access and fusion settings below it. Stale build
+  directories are renamed aside and removed on a background thread. hello: 10 MB.
 - `modules/`: wasmtime's own cache (`Config::cache`), keyed by the SHA-256 of a module's bytes and the compiler's
-  settings: the module of a translation hit is loaded, not compiled. hello: 12 MB (zstd).
+  settings: the module of a translation hit is loaded, not compiled. Within one a64sim, a batch's compiled module is
+  shared by every process that reaches it. hello: 12 MB (zstd).
+
+**Compile cost [measured, Apple M3 Max, 2026-12-01].** Compiling is what makes a64sim slow, not running the code: a
+cold SpringBoard boot spent 215 s of its 253 s CPU in Cranelift (76,095 batches). On the same 78,744 blocks of real
+batches, dynarmic's own backend (x86Sim's path; arm64 backend here) takes ~8 us a block, a64wasm's translation to
+wasm ~5 us, Cranelift ~160-200 us plus a fixed cost per module (`tools/a64sim/target/work/compilebench`). What
+lowers it:
+
+| cgdraw (one process, fresh cache dir) | cold | warm (cache) |
+|---|---|---|
+| before (batch wasm held its table base and other batches' indices) | 15.5 s, 3,859 batches | 4.1 s (3,681 of 3,855 batches hit) |
+| position-independent batches | 20.7 s, 7,236 batches | 4.4 s (all hit) |
+| + pure helpers in one runtime module (`rt`) | 16.9 s | 3.5 s |
+| + each batch imports only the functions and signatures it uses (fixed cost 843 -> 521 us a module) | 18.1 s* | 3.6 s |
+| + cold blocks run in x86Sim's interpreter up to 128 times first (`A64SIM_INTERP`, 0 off) | 9.1 s, 2,490 batches | 2.8 s |
+
+\* measured while a device boot ran beside it (CPU 71 -> 66 s against the row above under the same load). Cranelift
+`OptLevel::None` with single-pass register allocation compiled 36% faster but ran the warm case twice as slowly:
+the defaults stay. The interpreter (dynarmic fork `backend/x64/a64_interp.cpp`, linked natively through
+`tools/a64wasm/interp/sim_glue.cpp`) takes integer code, loads/stores and branches; svc, exclusives, atomics, FP
+arithmetic and system registers stop it and the block is translated from there. Its threshold is higher than
+x86Sim's 2 because a compiled block costs ~25x more here (N 0/8/32/64/128: cold 17.7/12.8/10.0/9.7/9.1 s). The
+browser build uses the same position-independent batches and `rt` module, but not the native interpreter.
 
 The neonfp cases cover integer NEON (add/sub/mul, compares, min/max, abs, logic, cnt, rbit, dup, shifts by
 immediate and by register, zip/uzp/trn, ext, uxtl/sxtl, xtn, saddlp/uaddlp, smull/umull, clz, tbl/tbx, rev16/32/64,
@@ -509,8 +532,7 @@ tools/a64sim/tests/build.sh tools/a64sim/target/tests && tools/a64sim/tests/run.
 host with Darwin layouts; a Linux host needs conversions, as Darling has). No signal delivery. Guest page protections
 are not enforced. Each process maps its own view of the shared cache (copy-on-write file mappings natively; a
 browser has no mmap, see section 7). WASM-native FP assumes FPCR = 0 (round to nearest, no flush-to-zero); integer
--> FP conversion with another rounding mode is refused. The translation cache keys on the table base too, so a run
-that reaches a pc in another order (other input, timing) translates that batch again.
+-> FP conversion with another rounding mode is refused.
 
 ## 7. What a real iOS Simulator would need
 
