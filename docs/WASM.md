@@ -330,9 +330,35 @@ flowchart TD
 
 **Warm boot [measured, standard 33 jobs, cache from an earlier boot of the same build].** Home screen at 131 s
 (cold, empty cache: 178 s; before this work ~6.5 min). Of the 29 processes' 462 s CPU, executing guest code is 424 s
-and loading cached code 43 s: every one of 149,268 batches came from the cache. objc_msgSend in a loop runs 16x
-slower than native (110 vs 7 ns for three sends); every branch out of a batch, call return and `br` probes the pc
-hash table, which is the next thing to make cheaper.
+and loading cached code 43 s: every one of 149,268 batches came from the cache.
+
+Execution work since then [measured, warm, interleaved A/B runs on an otherwise idle M3 Max]: reusing a window check
+for the same address within a block (read-modify-write 4.18 -> 3.15 ns, native 0.68), inline pc-hash probes at
+cross-batch transfers, small leaf callees emitted inside their callers' batches (direct call + return 6.0 -> 3.3 ns),
+and os_unfair_lock fast paths as guest CAS stubs with the host only on contention (lock + unlock 289 -> 20 ns, native
+2). Home moved 130.5 -> 123.5 s (median of two runs each), far less than the microbenchmarks: SpringBoard is the
+critical path and is CPU-bound on one host thread (113-116 s of CPU by home, 2 s blocked), since every guest thread
+of a process runs on that process's single host thread. The objc method cache behaves exactly as natively
+(cold misses, growth, then none); method-list search stays ~25x native.
+
+Warm boots also exposed a host-descriptor bug: compiled modules stay mapped with their files open, so host fds
+passed 1024, and `select` refused any guest fd whose host fd was above FD_SETSIZE. Foundation's stream polling then
+retried forever and SpringBoard never idled after home (25.7M -> 145.8M select calls in 60 s). Host fd sets are now
+sized to the highest host fd (`select$DARWIN_EXTSN`), with `tests/selectfds` covering it: SpringBoard's execute time
+to 60 s after home 163 -> 100.5 s, all-process CPU 497 -> 431 s.
+
+**Where SpringBoard's time goes [measured, warm].** `A64SIM_PERFMAP=1` writes each batch's code range to
+`/tmp/perf-<host pid>.map` (all guest processes share one host process; each runs on a host thread named
+`pid <task>`), so macOS `sample` attributes JIT time to guest functions; `A64SIM_GUEST_SAMPLE=<ms>` samples the
+running guest thread's lr and frame-pointer chain to `/tmp/a64sim-gsample-<task>.txt`, which host stacks cannot show
+(batches return to the dispatcher). Two thirds of SpringBoard's host-thread samples before home are in dyld_sim
+(`mach_o::Header::forEachLoadCommand`, `forEachSegment`, `Image::makeFromDyldMapped`, `validLinkedit`): its launch,
+before `main`, takes 56 s of the 114 s to home (InputUI 25 s, assistantd 14 s, most processes ~2.5 s). SpringBoard
+depends on ~1,430 images, many of them frameworks outside the shared cache (SpringBoard.framework alone is 36 MB),
+which dyld maps, fixes up and binds at every launch; dyld_sim keeps no launch closure. Loading and binding
+SpringBoard.framework's closure up to the first add-image notification: native 4.15 s, a64sim 51.3 s (12.4x, the
+ordinary translation cost, not a pathology). Faster execution shrinks it in proportion; skipping it needs the
+post-launch state saved and restored (a per-executable dyld snapshot, or a whole boot snapshot).
 
 **Compile cost [measured, Apple M3 Max, 2026-12-01].** Compiling is what makes a64sim slow, not running the code: a
 cold SpringBoard boot spent 215 s of its 253 s CPU in Cranelift (76,095 batches). On the same 78,744 blocks of real

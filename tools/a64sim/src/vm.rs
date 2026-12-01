@@ -369,6 +369,7 @@ fn block_at(cx: &mut impl AsContextMut<Data = Host>, pc: u64) -> Result<u32> {
     let table_base = Global::new(&mut *cx, GlobalType::new(ValType::I32, Mutability::Const), Val::I32(base as i32))?;
     linker.define(&*cx, "env", "table_base", table_base)?;
     linker.instantiate(&mut *cx, &module)?;
+    perf_map(&module, pc);
     let t2 = std::time::Instant::now();
     let mut funcs = Vec::with_capacity(n);
     for i in 0..n {
@@ -405,6 +406,22 @@ fn block_at(cx: &mut impl AsContextMut<Data = Host>, pc: u64) -> Result<u32> {
     }
     if xcache::sharing() { h.batches.push(batch); }
     Ok(h.known[&pc])
+}
+
+/// A64SIM_PERFMAP=1: each batch's machine code range goes to /tmp/perf-<pid>.map ("start size batch_<pc>"), so a
+/// host sampler (macOS `sample`, perf) can attribute JIT frames to the guest function the batch starts at.
+fn perf_map(module: &Module, pc: u64) {
+    use std::io::Write as _;
+    static MAP: std::sync::LazyLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::LazyLock::new(|| {
+        std::env::var("A64SIM_PERFMAP").is_ok_and(|v| v == "1").then(|| {
+            let path = format!("/tmp/perf-{}.map", std::process::id());
+            std::fs::OpenOptions::new().create(true).append(true).open(path).map(std::sync::Mutex::new).ok()
+        }).flatten()
+    });
+    if let Some(file) = MAP.as_ref() {
+        let text = module.text();
+        let _ = writeln!(file.lock().unwrap(), "{:x} {:x} batch_{pc:x}", text.as_ptr() as usize, text.len());
+    }
 }
 
 /// runs guest code until the thread that calls this (the owner of the loop) reaches stop_pc. Other guest threads

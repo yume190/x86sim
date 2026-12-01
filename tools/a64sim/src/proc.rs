@@ -372,6 +372,7 @@ fn run_image(s: &mut Start) -> Result<i32> {
     if std::env::var_os("A64SIM_PROFILE").is_some() {
         eprintln!("a64sim: profile_image task={} path={} mh={dyld_mh:#x} entry={dyld_entry:#x}", s.task, dyld_path);
     }
+    let _sampler = GuestSampler::start(mem, s.task);
 
     // ---- KernelArgs as dyld_sim expects them: mainExecutable, argc, argv..., 0, envp..., 0, apple..., 0
     let argv = &s.argv;
@@ -471,6 +472,76 @@ enum Action {
     Dup2(i32, i32),
     Close(i32),
     Inherit(i32),
+}
+
+/// A64SIM_GUEST_SAMPLE=<ms>: a diagnostic thread reads the running guest thread's lr and frame-pointer chain every
+/// <ms> ms (registers are stored to the CpuState as they are written) and, when the process ends, writes
+/// "count lr caller1 caller2 ..." lines to /tmp/a64sim-gsample-<task>.txt. Host samplers see translated code only as
+/// separate batches; this recovers the guest's callers. Reads go through mach_vm_read_overwrite, so a stale or
+/// garbage frame pointer ends the walk instead of faulting the host.
+struct GuestSampler {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl GuestSampler {
+    fn start(mem: Mem, task: u32) -> Option<GuestSampler> {
+        let base = mem.base as u64;
+        let ms: u64 = std::env::var("A64SIM_GUEST_SAMPLE").ok()?.parse().ok().filter(|&ms| ms > 0)?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::Builder::new().name(format!("guest sampler {task}")).spawn(move || {
+            unsafe extern "C" {
+                static mach_task_self_: u32;
+                fn mach_vm_read_overwrite(task: u32, address: u64, size: u64, data: u64, out: *mut u64) -> i32;
+            }
+            let read = |guest: u64| -> Option<[u64; 2]> {
+                if !(mem::WINDOW_LO..mem::WINDOW_HI - 16).contains(&guest) || guest & 7 != 0 { return None; }
+                let mut pair = [0u64; 2];
+                let mut got = 0u64;
+                let r = unsafe { mach_vm_read_overwrite(mach_task_self_, base + guest, 16,
+                                                        pair.as_mut_ptr() as u64, &mut got) };
+                (r == 0 && got == 16).then_some(pair)
+            };
+            let dump = |stacks: &HashMap<Vec<u64>, u64>| {
+                let mut rows: Vec<_> = stacks.iter().collect();
+                rows.sort_by(|a, b| b.1.cmp(a.1));
+                let text: String = rows.iter().map(|(stack, n)| {
+                    let frames: Vec<String> = stack.iter().map(|a| format!("{a:#x}")).collect();
+                    format!("{n} {}\n", frames.join(" "))
+                }).collect();
+                let _ = std::fs::write(format!("/tmp/a64sim-gsample-{task}.txt"), text);
+            };
+            let mut stacks: HashMap<Vec<u64>, u64> = HashMap::new();
+            let mut ticks = 0u64;
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                // the CpuState sits below the window (always mapped); frames must be inside it
+                let (fp, lr) = unsafe { (((base + vm::STATE + 29 * 8) as *const u64).read_volatile(),
+                                         ((base + vm::STATE + 30 * 8) as *const u64).read_volatile()) };
+                let mut stack = vec![lr];
+                let mut fp = fp;
+                while stack.len() < 64 {
+                    let Some([next, ret]) = read(fp) else { break };
+                    if ret == 0 { break; }
+                    stack.push(ret);
+                    if next <= fp { break; }
+                    fp = next;
+                }
+                *stacks.entry(stack).or_default() += 1;
+                ticks += 1;
+                // a64sim is usually stopped by a signal, which skips Drop: keep the file current
+                if ticks % (5000 / ms).max(1) == 0 { dump(&stacks); }
+            }
+            dump(&stacks);
+        }).ok()?;
+        Some(GuestSampler { stop, thread: Some(thread) })
+    }
+}
+impl Drop for GuestSampler {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
 }
 
 fn cstrs(m: Mem, mut a: u64) -> Vec<String> {
