@@ -8,7 +8,7 @@ wasm32; nothing runs natively except the static file server.
 | file | what |
 |---|---|
 | `translator/build.sh` | builds `build/a64translate.wasm` (tools/a64wasm's dynamic translator + dynarmic's A64 frontend, wasm32-wasip1, wasm exceptions) and `build/a64helpers.wasm` (`helpers.wat`: the v128 helper imports) |
-| `web/translator.js` | loads both; `translate(pc, tableBase, readWord, known)`, `helperImports(memory)` |
+| `web/translator.js` | loads both; `translate(pc, readWord)`, `runtimeWasm()`, `helperImports(memory)` |
 | `web/main.js` | one guest process Worker: executable/dyld loading, device environment, guest entry/exit |
 | `web/vm.js`, `mem.js`, `macho.js`, `sys.js` | ports of `vm.rs`, `mem.rs`, `macho.rs`, `sys.rs` |
 | `web/thread.js`, `kq.js`, `mach.js` | green threads, synchronization, kqueues/workloops/process events, and Mach IPC |
@@ -17,6 +17,12 @@ wasm32; nothing runs natively except the static file server.
 | `web/cg.js` | SimFramebuffer Linux traps and SFBR ring presentation |
 | `web/index.html` | the page: choose a program, run, stdout/stderr, timings, comparison with arm64 hardware |
 | `serve.py` | static server, 127.0.0.1 only (python3 standard library) |
+
+Each `Vm` compiles and instantiates the translator's pure helper runtime once, sharing its exports as `rt` with
+every batch. Batch modules are position independent: each instance imports its table offset as `env.table_base`.
+
+Mach receive ports may belong to multiple port sets. Insert preserves existing memberships and reports duplicates;
+extract and port-set destruction remove only the selected membership, while move replaces all memberships.
 
 ## Build and run
 

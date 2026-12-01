@@ -30,8 +30,8 @@ struct a64wasm_batch {
     std::string error;
 };
 
-extern "C" a64wasm_batch *a64wasm_translate(void *ctx, a64wasm_read32_fn read32, a64wasm_known_fn known, uint64_t pc,
-                                            uint32_t table_base, uint32_t max_blocks, int checked) {
+extern "C" a64wasm_batch *a64wasm_translate(void *ctx, a64wasm_read32_fn read32, uint64_t pc, uint32_t max_blocks,
+                                            int checked) {
     auto *out = new a64wasm_batch;
     try {
         const auto read_code = [&](uint64_t a) -> std::optional<uint32_t> {
@@ -41,9 +41,11 @@ extern "C" a64wasm_batch *a64wasm_translate(void *ctx, a64wasm_read32_fn read32,
         };
         std::vector<std::unique_ptr<Dynarmic::IR::Block>> owned;
         std::vector<std::pair<uint64_t, Dynarmic::IR::Block *>> blocks;
-        std::unordered_map<uint64_t, uint32_t> known_idx;
         std::deque<uint64_t> work{pc};
         std::set<uint64_t> seen{pc};
+        // The batch is the part of pc's function reachable from it: what is already translated elsewhere plays no
+        // part (the same pc gives the same module in every process and run). Calls are not followed into the callee
+        // (it is its own batch, shared by its callers); the call's return address is.
         while (!work.empty() && blocks.size() < max_blocks) {
             const uint64_t at = work.front();
             work.pop_front();
@@ -54,22 +56,26 @@ extern "C" a64wasm_batch *a64wasm_translate(void *ctx, a64wasm_read32_fn read32,
             blocks.push_back({at, &b});
             out->guest_insns += b.CycleCount();
             std::vector<uint64_t> next;
-            static_successors(b, next);
+            static_successors(b, next, false);
             for (uint64_t n : next) {
                 if (n & 3 || !seen.insert(n).second) continue;
-                if (uint32_t k = known(ctx, n)) { known_idx[n] = k; continue; }
                 work.push_back(n);
             }
         }
         BackendOptions opt;
         opt.checked_memory = checked != 0;
-        out->m = emit_dyn_module(blocks, table_base, known_idx, opt);
+        out->m = emit_dyn_module(blocks, opt);
     } catch (const std::exception &e) {
         out->error = e.what();
     }
     return out;
 }
 
+extern "C" const uint8_t *a64wasm_runtime_wasm(size_t *len) {
+    static const std::vector<uint8_t> wasm = emit_dyn_runtime();
+    *len = wasm.size();
+    return wasm.data();
+}
 extern "C" const uint8_t *a64wasm_batch_wasm(const a64wasm_batch *b, size_t *len) {
     *len = b->m.wasm.size();
     return b->m.wasm.data();

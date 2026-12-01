@@ -42,16 +42,18 @@ struct BackendStats {
 std::vector<uint8_t> emit_module(const MachO &m, const Translation &t, const BackendOptions &opt, BackendStats &stats);
 
 // Dynamic mode (a64sim): a module for a batch of blocks found while the program runs. It imports env.memory (memory64,
-// guest address == linear address), env.table (funcref) and a64.{die,svc,cntpct}; block i is table element
-// table_base + i. Branches to blocks of this batch are direct tail calls; to `known` pcs (earlier batches) indirect
-// calls of a constant index; anything else goes through the pc hash table and back to the host when not translated.
+// guest address == linear address), env.table (funcref), env.table_base (i32: where its blocks go in the table) and
+// a64.{die,svc,cntpct}; block i is table element table_base + i. Branches to blocks of this batch are direct tail
+// calls; anything else goes through the pc hash table and back to the host when not translated. The wasm depends
+// only on the guest code, so it can be cached and shared by every process.
 struct DynModule {
     std::vector<uint8_t> wasm;
     std::vector<uint64_t> pcs;                                  // block i's guest pc
     std::vector<std::pair<uint64_t, std::string>> unsupported;  // blocks that stop the run: pc, IR opcode
 };
-DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, Dynarmic::IR::Block *>> &blocks, uint32_t table_base,
-                          const std::unordered_map<uint64_t, uint32_t> &known, const BackendOptions &opt);
+DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, Dynarmic::IR::Block *>> &blocks, const BackendOptions &opt);
+// The module every batch imports "rt" (umulh, smulh, the divisions, bswap32/64) from: instantiate it once per store.
+std::vector<uint8_t> emit_dyn_runtime();
 
 // svc immediate the backend routes to the host interface import a64.hostcall(func = x16, state) (tools/mtlgpu)
 constexpr uint32_t kHostcallSvc = 0x100;

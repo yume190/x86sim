@@ -1,7 +1,8 @@
-//! A translation depends on its instruction reads, known successor indices, table base, batch settings and
-//! translator build. Disk entries and the in-memory cache validate all these inputs, including for executables
-//! and private dylibs whose addresses can coincide between processes. A validated batch owns a compiled
-//! wasmtime Module for its engine, while every process instantiates it with its own memory and table.
+//! A translation depends only on its instruction reads, batch settings and translator build (the wasm has no table
+//! position or other batches' indices in it), so one translation and one compiled module serve every process and
+//! run. Disk entries and the in-memory cache validate the reads, including for executables and private dylibs whose
+//! addresses can coincide between processes. A validated batch owns a compiled wasmtime Module for its engine, while
+//! every process instantiates it with its own memory, table and table base.
 //! A64SIM_MEMORY_CACHE=0 disables sharing for comparisons; A64SIM_CACHE=0 disables both cache layers.
 //! Retired build directories are atomically detached and removed in the background, never on guest startup.
 
@@ -17,11 +18,10 @@ pub struct Translation {
     pub unsupported: Vec<(u64, String)>,
 }
 
-/// what the translator saw: instruction words read (None: not readable) and known-block lookups (0: none)
+/// what the translator saw: instruction words read (None: not readable)
 #[derive(Default)]
 pub struct Inputs {
     pub reads: HashMap<u64, Option<u32>>,
-    pub lookups: HashMap<u64, u32>,
 }
 
 pub struct Batch {
@@ -30,15 +30,14 @@ pub struct Batch {
     module: Mutex<Option<Module>>,
 }
 
-/// Compact immutable input arrays avoid retaining each translator callback's oversized hash tables.
+/// A compact immutable input array avoids retaining each translator callback's oversized hash table.
 struct RecordedInputs {
     reads: Box<[(u64, Option<u32>)]>,
-    lookups: Box<[(u64, u32)]>,
 }
 
 impl From<Inputs> for RecordedInputs {
     fn from(inputs: Inputs) -> Self {
-        Self { reads: inputs.reads.into_iter().collect(), lookups: inputs.lookups.into_iter().collect() }
+        Self { reads: inputs.reads.into_iter().collect() }
     }
 }
 
@@ -60,7 +59,7 @@ pub enum Source { Fresh, Disk, Memory }
 
 type Variants = Arc<Mutex<Vec<Weak<Batch>>>>;
 // The index holds weak references: an exited process or xpcproxy SETEXEC releases batches no live store uses.
-static MEMORY: LazyLock<Mutex<HashMap<(u64, u32), Variants>>> = LazyLock::new(Mutex::default);
+static MEMORY: LazyLock<Mutex<HashMap<u64, Variants>>> = LazyLock::new(Mutex::default);
 static SHARE: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("A64SIM_CACHE").as_deref() != Ok("0") && std::env::var("A64SIM_MEMORY_CACHE").as_deref() != Ok("0")
 });
@@ -69,21 +68,21 @@ pub fn sharing() -> bool { *SHARE }
 
 /// The lookup key is the disk key. Distinct valid inputs at the same key retain separate versions rather than
 /// overwriting another process's executable. Only this key's lock spans translation; unrelated batches proceed.
-pub fn batch(pc: u64, base: u32, read: impl Fn(u64) -> Option<u32>, known: impl Fn(u64) -> u32,
+pub fn batch(pc: u64, read: impl Fn(u64) -> Option<u32>,
              create: impl FnOnce() -> Result<(Translation, Inputs)>) -> Result<(Arc<Batch>, Source)> {
-    let variants = SHARE.then(|| MEMORY.lock().unwrap().entry((pc, base)).or_default().clone());
+    let variants = SHARE.then(|| MEMORY.lock().unwrap().entry(pc).or_default().clone());
     let mut versions = variants.as_ref().map(|slot| slot.lock().unwrap());
     if let Some(versions) = versions.as_mut() {
         versions.retain(|b| b.strong_count() != 0);
-        if let Some(batch) = versions.iter().filter_map(Weak::upgrade).find(|b| valid(&b.inputs, &read, &known)) {
+        if let Some(batch) = versions.iter().filter_map(Weak::upgrade).find(|b| valid(&b.inputs, &read)) {
             return Ok((batch, Source::Memory));
         }
     }
-    let (translation, inputs, source) = if let Some((t, inputs)) = load(pc, base, &read, &known) {
+    let (translation, inputs, source) = if let Some((t, inputs)) = load(pc, &read) {
         (t, inputs, Source::Disk)
     } else {
         let (t, inputs) = create()?;
-        if let Err(e) = save(pc, base, &inputs, &t) { eprintln!("a64sim: translation cache: {e}"); }
+        if let Err(e) = save(pc, &inputs, &t) { eprintln!("a64sim: translation cache: {e}"); }
         (t, inputs.into(), Source::Fresh)
     };
     let batch = Arc::new(Batch { translation, inputs, module: Mutex::new(None) });
@@ -91,12 +90,11 @@ pub fn batch(pc: u64, base: u32, read: impl Fn(u64) -> Option<u32>, known: impl 
     Ok((batch, source))
 }
 
-fn valid(inputs: &RecordedInputs, read: &impl Fn(u64) -> Option<u32>, known: &impl Fn(u64) -> u32) -> bool {
+fn valid(inputs: &RecordedInputs, read: &impl Fn(u64) -> Option<u32>) -> bool {
     inputs.reads.iter().all(|&(pc, word)| read(pc) == word)
-        && inputs.lookups.iter().all(|&(pc, index)| known(pc) == index)
 }
 
-const MAGIC: &[u8; 8] = b"A64XLAT1";
+const MAGIC: &[u8; 8] = b"A64XLAT2";
 
 static DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
     let top = crate::CACHE_ROOT.as_ref()?.join("translations");
@@ -133,8 +131,8 @@ pub fn enabled() -> bool {
     *SHARE || DIR.is_some()
 }
 
-fn path(pc: u64, base: u32) -> Option<PathBuf> {
-    Some(DIR.as_ref()?.join(format!("{pc:x}-{base:x}")))
+fn path(pc: u64) -> Option<PathBuf> {
+    Some(DIR.as_ref()?.join(format!("{pc:x}")))
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -158,9 +156,9 @@ impl Reader<'_> {
     }
 }
 
-/// the cached translation of the batch at pc for this table base, if what it was made from is unchanged
-fn load(pc: u64, base: u32, read: impl Fn(u64) -> Option<u32>, known: impl Fn(u64) -> u32) -> Option<(Translation, RecordedInputs)> {
-    let bytes = std::fs::read(path(pc, base)?).ok()?;
+/// the cached translation of the batch at pc, if the code it was made from is unchanged
+fn load(pc: u64, read: impl Fn(u64) -> Option<u32>) -> Option<(Translation, RecordedInputs)> {
+    let bytes = std::fs::read(path(pc)?).ok()?;
     let mut r = Reader(&bytes);
     if r.take(MAGIC.len())? != MAGIC {
         return None;
@@ -177,16 +175,6 @@ fn load(pc: u64, base: u32, read: impl Fn(u64) -> Option<u32>, known: impl Fn(u6
         }
         reads.push((a, (ok != 0).then_some(w)));
     }
-    let count = r.u32()? as usize;
-    if count > r.0.len() / 12 { return None; }
-    let mut lookups = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (p, k) = (r.u64()?, r.u32()?);
-        if known(p) != k {
-            return None;
-        }
-        lookups.push((p, k));
-    }
     let guest_insns = r.u64()?;
     let pcs = (0..r.u32()?).map(|_| r.u64()).collect::<Option<Vec<_>>>()?;
     let mut unsupported = Vec::new();
@@ -197,12 +185,12 @@ fn load(pc: u64, base: u32, read: impl Fn(u64) -> Option<u32>, known: impl Fn(u6
     }
     let n = r.u32()? as usize;
     let wasm = r.take(n)?.to_vec();
-    Some((Translation { wasm, pcs, guest_insns, unsupported }, RecordedInputs { reads: reads.into_boxed_slice(), lookups: lookups.into_boxed_slice() }))
+    Some((Translation { wasm, pcs, guest_insns, unsupported }, RecordedInputs { reads: reads.into_boxed_slice() }))
 }
 
 /// stores a translation and what it was made from (written to a temporary file, then renamed into place)
-fn save(pc: u64, base: u32, seen: &Inputs, t: &Translation) -> std::io::Result<()> {
-    let Some(p) = path(pc, base) else { return Ok(()) };
+fn save(pc: u64, seen: &Inputs, t: &Translation) -> std::io::Result<()> {
+    let Some(p) = path(pc) else { return Ok(()) };
     let mut b = Vec::with_capacity(t.wasm.len() + 13 * seen.reads.len() + 64);
     b.extend_from_slice(MAGIC);
     b.extend_from_slice(&(seen.reads.len() as u32).to_le_bytes());
@@ -210,11 +198,6 @@ fn save(pc: u64, base: u32, seen: &Inputs, t: &Translation) -> std::io::Result<(
         b.extend_from_slice(&a.to_le_bytes());
         b.push(w.is_some() as u8);
         b.extend_from_slice(&w.unwrap_or(0).to_le_bytes());
-    }
-    b.extend_from_slice(&(seen.lookups.len() as u32).to_le_bytes());
-    for (&pc, &k) in &seen.lookups {
-        b.extend_from_slice(&pc.to_le_bytes());
-        b.extend_from_slice(&k.to_le_bytes());
     }
     b.extend_from_slice(&t.guest_insns.to_le_bytes());
     b.extend_from_slice(&(t.pcs.len() as u32).to_le_bytes());
@@ -242,10 +225,9 @@ mod tests {
     use super::*;
     use std::sync::{atomic::{AtomicUsize, Ordering}, Barrier};
 
-    fn translation(pc: u64, word: u32, successor: u32) -> (Translation, Inputs) {
+    fn translation(pc: u64, word: u32) -> (Translation, Inputs) {
         let mut inputs = Inputs::default();
         inputs.reads.insert(pc, Some(word));
-        inputs.lookups.insert(pc + 4, successor);
         (Translation { wasm: b"\0asm\x01\0\0\0".to_vec(), pcs: vec![pc], guest_insns: 1, unsupported: Vec::new() }, inputs)
     }
 
@@ -254,16 +236,14 @@ mod tests {
     }
 
     #[test]
-    fn same_address_keeps_distinct_code_and_successor_versions() {
+    fn same_address_keeps_distinct_code_versions() {
         let pc = key();
-        let get = |word, successor| batch(pc, 17, |_| Some(word), |_| successor, || Ok(translation(pc, word, successor))).unwrap().0;
-        let first = get(0xd65f03c0, 0);
-        let other_code = get(0xd503201f, 0);
-        let other_successor = get(0xd65f03c0, 42);
+        let get = |word| batch(pc, |_| Some(word), || Ok(translation(pc, word))).unwrap().0;
+        let first = get(0xd65f03c0);
+        let other_code = get(0xd503201f);
         assert!(!Arc::ptr_eq(&first, &other_code));
-        assert!(!Arc::ptr_eq(&first, &other_successor));
-        assert!(Arc::ptr_eq(&first, &get(0xd65f03c0, 0)));
-        if let Some(p) = path(pc, 17) { let _ = std::fs::remove_file(p); }
+        assert!(Arc::ptr_eq(&first, &get(0xd65f03c0)));
+        if let Some(p) = path(pc) { let _ = std::fs::remove_file(p); }
     }
 
     #[test]
@@ -276,9 +256,9 @@ mod tests {
         std::thread::scope(|scope| {
             let workers: Vec<_> = (0..4).map(|_| scope.spawn(|| {
                 barrier.wait();
-                let (batch, _) = batch(pc, 18, |_| Some(1), |_| 0, || {
+                let (batch, _) = batch(pc, |_| Some(1), || {
                     translations.fetch_add(1, Ordering::Relaxed);
-                    Ok(translation(pc, 1, 0))
+                    Ok(translation(pc, 1))
                 }).unwrap();
                 let (_, cached) = batch.module(&engine).unwrap();
                 if !cached { compilations.fetch_add(1, Ordering::Relaxed); }
@@ -288,12 +268,12 @@ mod tests {
         });
         assert_eq!(translations.load(Ordering::Relaxed), 1);
         assert_eq!(compilations.load(Ordering::Relaxed), 1);
-        if let Some(p) = path(pc, 18) { let _ = std::fs::remove_file(p); }
+        if let Some(p) = path(pc) { let _ = std::fs::remove_file(p); }
     }
 
     #[test]
     fn compiled_modules_never_cross_engines() {
-        let (translation, inputs) = translation(0x100000000, 1, 0);
+        let (translation, inputs) = translation(0x100000000, 1);
         let batch = Batch { translation, inputs: inputs.into(), module: Mutex::new(None) };
         let first = Engine::default();
         let second = Engine::default();
@@ -328,18 +308,17 @@ mod tests {
     }
 
     #[test]
-    fn disk_round_trip_preserves_unreadable_words_and_successor_indices() {
+    fn disk_round_trip_preserves_unreadable_words() {
         let pc = key();
-        let (translation, mut inputs) = translation(pc, 0xd65f03c0, 7);
+        let (translation, mut inputs) = translation(pc, 0xd65f03c0);
         inputs.reads.insert(pc + 8, None);
-        save(pc, 19, &inputs, &translation).unwrap();
+        save(pc, &inputs, &translation).unwrap();
         let read = |a| if a == pc { Some(0xd65f03c0) } else { None };
-        let (loaded, recorded) = load(pc, 19, read, |_| 7).unwrap();
+        let (loaded, recorded) = load(pc, read).unwrap();
         assert_eq!(loaded.wasm, translation.wasm);
         assert_eq!(loaded.pcs, translation.pcs);
-        assert!(valid(&recorded, &read, &|_| 7));
-        assert!(load(pc, 19, |_| Some(0), |_| 7).is_none());
-        assert!(load(pc, 19, read, |_| 42).is_none());
-        if let Some(p) = path(pc, 19) { let _ = std::fs::remove_file(p); }
+        assert!(valid(&recorded, &read));
+        assert!(load(pc, |_| Some(0)).is_none());
+        if let Some(p) = path(pc) { let _ = std::fs::remove_file(p); }
     }
 }

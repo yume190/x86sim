@@ -11,7 +11,7 @@ import { THREAD_EXIT_PC } from './thread.js';
 // tools/a64wasm/src/abi.h
 export const STATE = 0x10000;
 export const HASH = 0x100000;
-const HASH_BITS = 20n;
+const HASH_BITS = 22n;
 const HASH_MUL = 0x9E37_79B9_7F4A_7C15n;
 export const K_SP = 31 * 8;
 export const K_PC = 32 * 8;
@@ -47,6 +47,7 @@ export class Vm {
     const helpers = translator.helperImports(memory);
     this.imports = {
       env: { memory, table: this.table },
+      rt: new WebAssembly.Instance(new WebAssembly.Module(translator.runtimeWasm())).exports,
       a64: {
         die: (msg, v) => { throw new Error(this.dieMessage(msg, v)); },
         // CNTVCT_EL0 at the 24 MHz CNTFRQ the translated code reports
@@ -101,9 +102,8 @@ export class Vm {
     const t0 = performance.now();
     const base = this.table.length;
     const mem = this.mem;
-    const t = this.translator.translate(pc, base,
-      (a) => (a >= BigInt(WINDOW_LO) && a + 4n <= BigInt(WINDOW_HI) ? mem.r32(a) : null),
-      (p) => this.known.get(p) ?? 0);
+    const t = this.translator.translate(pc,
+      (a) => (a >= BigInt(WINDOW_LO) && a + 4n <= BigInt(WINDOW_HI) ? mem.r32(a) : null));
     const n = t.pcs.length;
     const t1 = performance.now();
     let module;
@@ -113,7 +113,9 @@ export class Vm {
       throw new Error(`compiling the batch at ${hex(pc)}: ${e.message}`);
     }
     this.table.grow(n);
-    new WebAssembly.Instance(module, this.imports);
+    // the batch's blocks go to the new elements: env.table_base (the module itself has no table position)
+    const tableBase = new WebAssembly.Global({ value: 'i32', mutable: false }, base);
+    new WebAssembly.Instance(module, { ...this.imports, env: { ...this.imports.env, table_base: tableBase } });
     const t2 = performance.now();
     for (let i = 0; i < n; i++) {
       const idx = base + i;

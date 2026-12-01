@@ -19,7 +19,7 @@ use wasmtime::*;
 // tools/a64wasm/src/abi.h
 pub const STATE: u64 = 0x10000;
 pub const HASH: u64 = 0x100000;
-const HASH_BITS: u32 = 20;
+const HASH_BITS: u32 = 22;
 const HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
 pub const K_SP: u64 = 31 * 8;
 pub const K_PC: u64 = 32 * 8;
@@ -75,13 +75,13 @@ pub fn configure(cfg: &mut Config) -> Result<()> {
 mod ffi {
     use std::os::raw::{c_char, c_int, c_void};
     pub type Read32 = extern "C" fn(*mut c_void, u64, *mut u32) -> c_int;
-    pub type Known = extern "C" fn(*mut c_void, u64) -> u32;
     #[repr(C)]
     pub struct Batch {
         _p: [u8; 0],
     }
     extern "C" {
-        pub fn a64wasm_translate(ctx: *mut c_void, rd: Read32, known: Known, pc: u64, table_base: u32, max: u32, checked: c_int) -> *mut Batch;
+        pub fn a64wasm_translate(ctx: *mut c_void, rd: Read32, pc: u64, max: u32, checked: c_int) -> *mut Batch;
+        pub fn a64wasm_runtime_wasm(len: *mut usize) -> *const u8;
         pub fn a64wasm_batch_wasm(b: *const Batch, len: *mut usize) -> *const u8;
         pub fn a64wasm_batch_blocks(b: *const Batch) -> usize;
         pub fn a64wasm_batch_pc(b: *const Batch, i: usize) -> u64;
@@ -259,9 +259,8 @@ impl Drop for Host {
     fn drop(&mut self) { self.profile(true); }
 }
 
-struct Ctx<'a> {
+struct Ctx {
     mem: Mem,
-    known: &'a HashMap<u64, u32>,
     seen: Option<RefCell<xcache::Inputs>>,  // recorded for the translation cache
 }
 fn read_word(mem: Mem, a: u64) -> Option<u32> {
@@ -281,20 +280,12 @@ extern "C" fn read32(ctx: *mut std::ffi::c_void, a: u64, out: *mut u32) -> i32 {
         None => 0,
     }
 }
-extern "C" fn known(ctx: *mut std::ffi::c_void, pc: u64) -> u32 {
-    let c = unsafe { &*(ctx as *const Ctx) };
-    let k = c.known.get(&pc).copied().unwrap_or(0);
-    if let Some(s) = &c.seen {
-        s.borrow_mut().lookups.insert(pc, k);
-    }
-    k
-}
 
-/// The batch at pc for this table base, validated against this process's instruction words and known blocks.
-fn translate(h: &Host, pc: u64, base: u32) -> Result<(Arc<xcache::Batch>, xcache::Source)> {
-    xcache::batch(pc, base, |a| read_word(h.mem, a), |p| h.known.get(&p).copied().unwrap_or(0), || {
-        let ctx = Ctx { mem: h.mem, known: &h.known, seen: xcache::enabled().then(RefCell::default) };
-        let batch = unsafe { ffi::a64wasm_translate(&ctx as *const Ctx as *mut _, read32, known, pc, base, BATCH_BLOCKS, CHECKED) };
+/// The batch at pc, validated against this process's instruction words (it depends on nothing else).
+fn translate(h: &Host, pc: u64) -> Result<(Arc<xcache::Batch>, xcache::Source)> {
+    xcache::batch(pc, |a| read_word(h.mem, a), || {
+        let ctx = Ctx { mem: h.mem, seen: xcache::enabled().then(RefCell::default) };
+        let batch = unsafe { ffi::a64wasm_translate(&ctx as *const Ctx as *mut _, read32, pc, BATCH_BLOCKS, CHECKED) };
         struct Free(*mut ffi::Batch);
         impl Drop for Free {
             fn drop(&mut self) {
@@ -328,7 +319,7 @@ fn block_at(cx: &mut impl AsContextMut<Data = Host>, pc: u64) -> Result<u32> {
     let t0 = std::time::Instant::now();
     let table = cx.as_context().data().table.unwrap();
     let base = table.size(cx.as_context()) as u32;
-    let (batch, source) = translate(cx.as_context().data(), pc, base)?;
+    let (batch, source) = translate(cx.as_context().data(), pc)?;
     let t = &batch.translation;
     let n = t.pcs.len();
     let t1 = std::time::Instant::now();
@@ -336,7 +327,10 @@ fn block_at(cx: &mut impl AsContextMut<Data = Host>, pc: u64) -> Result<u32> {
     let (module, shared_module) = batch.module(&engine).map_err(|e| format_err!("compiling the batch at {pc:#x}: {e:?}"))?;
     let compiled = Instant::now();
     table.grow(&mut *cx, n as u64, Ref::Func(None))?;
-    let linker = cx.as_context().data().linker.clone().unwrap();
+    // the module has no table position of its own: its blocks go to the new elements (env.table_base)
+    let mut linker = (*cx.as_context().data().linker.clone().unwrap()).clone();
+    let table_base = Global::new(&mut *cx, GlobalType::new(ValType::I32, Mutability::Const), Val::I32(base as i32))?;
+    linker.define(&*cx, "env", "table_base", table_base)?;
     linker.instantiate(&mut *cx, &module)?;
     let t2 = std::time::Instant::now();
     let mut funcs = Vec::with_capacity(n);
@@ -481,6 +475,26 @@ pub fn call_guest(cx: &mut impl AsContextMut<Data = Host>, pc: u64, args: &[u64]
     let x0 = h.x(0);
     h.mem.bytes(STATE, STATE_SIZE).copy_from_slice(&saved);
     Ok(x0)
+}
+
+/// the runtime module's helpers ("rt": umulh .. bswap64), which every batch imports instead of compiling its own:
+/// compiled once per engine, instantiated once per process
+pub fn link_runtime(store: &mut Store<Host>, linker: &mut Linker<Host>) -> Result<()> {
+    static RUNTIME: std::sync::Mutex<Option<Module>> = std::sync::Mutex::new(None);
+    let module = {
+        let mut slot = RUNTIME.lock().unwrap();
+        match slot.as_ref().filter(|m| Engine::same(m.engine(), store.engine())) {
+            Some(m) => m.clone(),
+            None => {
+                let mut len = 0usize;
+                let wasm = unsafe { std::slice::from_raw_parts(ffi::a64wasm_runtime_wasm(&mut len), len) };
+                slot.insert(Module::new(store.engine(), wasm)?).clone()
+            }
+        }
+    };
+    let instance = linker.instantiate(&mut *store, &module)?;
+    linker.instance(&mut *store, "rt", instance)?;
+    Ok(())
 }
 
 /// the imports every translated module takes besides memory and table

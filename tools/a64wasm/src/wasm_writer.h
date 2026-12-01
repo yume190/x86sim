@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace a64wasm::wasm {
@@ -33,6 +34,10 @@ struct Buf {
 
 // Instruction stream of one function body.
 struct Code : Buf {
+    // Dynamic batches compact imports and signatures after emission; retain the affected call immediates.
+    struct CallIndex { size_t offset; bool indirect; };
+    bool track_calls = false;
+    std::vector<CallIndex> calls;
     // control
     void block(uint8_t bt = 0x40) { byte(0x02); byte(bt); }
     void loop(uint8_t bt = 0x40) { byte(0x03); byte(bt); }
@@ -43,10 +48,14 @@ struct Code : Buf {
     void br_if(uint32_t d) { byte(0x0d); uleb(d); }
     void ret() { byte(0x0f); }
     void unreachable() { byte(0x00); }
-    void call(uint32_t f) { byte(0x10); uleb(f); }
-    void call_indirect(uint32_t type, uint32_t table = 0) { byte(0x11); uleb(type); uleb(table); }
-    void return_call(uint32_t f) { byte(0x12); uleb(f); }
-    void return_call_indirect(uint32_t type, uint32_t table = 0) { byte(0x13); uleb(type); uleb(table); }
+    void call(uint32_t f) { byte(0x10); if (track_calls) calls.push_back({b.size(), false}); uleb(f); }
+    void call_indirect(uint32_t type, uint32_t table = 0) {
+        byte(0x11); if (track_calls) calls.push_back({b.size(), true}); uleb(type); uleb(table);
+    }
+    void return_call(uint32_t f) { byte(0x12); if (track_calls) calls.push_back({b.size(), false}); uleb(f); }
+    void return_call_indirect(uint32_t type, uint32_t table = 0) {
+        byte(0x13); if (track_calls) calls.push_back({b.size(), true}); uleb(type); uleb(table);
+    }
     void drop() { byte(0x1a); }
     void select() { byte(0x1b); }
     // variables
@@ -138,6 +147,9 @@ struct Module {
     std::vector<uint32_t> table;  // function indices of table 0, element i at index table_offset + i
     uint32_t table_offset = 0;
     std::string table_import_module, table_import_field;  // non-empty: table 0 imported (min table_offset + size)
+    // non-empty: the element segment's offset is this imported immutable i32 global (global 0) instead of table_offset,
+    // so the same module can fill any part of an imported table (a64sim's batches: one module per batch, cached)
+    std::string table_base_import_module, table_base_import_field;
     uint64_t memory_pages = 1;
     bool memory64 = false;  // i64 addresses (memory64 proposal)
     std::string memory_import_module, memory_import_field;  // non-empty: memory imported instead of defined
@@ -155,6 +167,74 @@ struct Module {
         return uint32_t(imports.size() - 1);  // only valid before any defined function is referenced by index
     }
     uint32_t func_index(size_t defined) const { return uint32_t(imports.size() + defined); }
+    // All call indices must be tracked during emission; compact once, immediately before encode().
+    void prune_unused_imports() {
+        auto index_at = [](const Code &c, size_t &at) {
+            uint32_t value = 0, shift = 0;
+            uint8_t byte;
+            do { byte = c.b[at++]; value |= uint32_t(byte & 0x7f) << shift; shift += 7; } while (byte & 0x80);
+            return value;
+        };
+        std::vector<uint32_t> remap(imports.size() + funcs.size(), ~0u);
+        std::vector<uint32_t> type_remap(types.size(), ~0u);
+        auto mark = [&](uint32_t i) { if (i < imports.size()) remap[i] = 0; };
+        for (const auto &f : funcs) {
+            type_remap[f.type] = 0;
+            for (const auto &call : f.code.calls) {
+                size_t at = call.offset;
+                uint32_t index = index_at(f.code, at);
+                if (call.indirect) type_remap[index] = 0;
+                else mark(index);
+            }
+        }
+        for (uint32_t i : table) mark(i);
+        for (const auto &e : func_exports) mark(e.second);
+        uint32_t kept = 0;
+        for (size_t i = 0; i < imports.size(); ++i) {
+            if (remap[i] != ~0u) {
+                remap[i] = kept;
+                if (kept != i) imports[kept] = std::move(imports[i]);
+                ++kept;
+            }
+        }
+        for (size_t i = 0; i < funcs.size(); ++i) remap[imports.size() + i] = kept + uint32_t(i);
+        imports.resize(kept);
+        for (uint32_t &i : table) i = remap[i];
+        for (auto &e : func_exports) e.second = remap[e.second];
+        for (const auto &i : imports) type_remap[i.type] = 0;
+        kept = 0;
+        for (size_t i = 0; i < types.size(); ++i) {
+            if (type_remap[i] == ~0u) continue;
+            type_remap[i] = kept;
+            if (kept != i) types[kept] = std::move(types[i]);
+            ++kept;
+        }
+        types.resize(kept);
+        for (auto &i : imports) i.type = type_remap[i.type];
+        for (auto &f : funcs) f.type = type_remap[f.type];
+        for (auto &f : funcs) {
+            Code &c = f.code;
+            size_t read = 0, write = 0;
+            for (const auto &call : c.calls) {
+                const size_t at = call.offset;
+                const size_t n = at - read;
+                if (write != read) std::memmove(c.b.data() + write, c.b.data() + read, n);
+                write += n;
+                read = at;
+                const uint32_t old = index_at(c, read);
+                uint32_t value = call.indirect ? type_remap[old] : remap[old];
+                do {
+                    uint8_t byte = value & 0x7f;
+                    value >>= 7;
+                    c.b[write++] = byte | (value ? 0x80 : 0);
+                } while (value);
+            }
+            const size_t n = c.b.size() - read;
+            if (write != read) std::memmove(c.b.data() + write, c.b.data() + read, n);
+            c.b.resize(write + n);
+            c.calls.clear();
+        }
+    }
 
     std::vector<uint8_t> encode() const;
 };
@@ -174,16 +254,17 @@ inline std::vector<uint8_t> Module::encode() const {
         section(1, s);
     }
     {  // imports
-        const bool tbl_imp = !table_import_module.empty();
-        Buf s; s.uleb(imports.size() + (memory_import_module.empty() ? 0 : 1) + (tbl_imp ? 1 : 0));
+        const bool tbl_imp = !table_import_module.empty(), base_imp = !table_base_import_module.empty();
+        Buf s; s.uleb(imports.size() + (memory_import_module.empty() ? 0 : 1) + (tbl_imp ? 1 : 0) + (base_imp ? 1 : 0));
         for (auto &i : imports) { s.name(i.module); s.name(i.field); s.byte(0x00); s.uleb(i.type); }
         if (!memory_import_module.empty()) {
             s.name(memory_import_module); s.name(memory_import_field); s.byte(0x02); s.byte(memory64 ? 0x04 : 0x00); s.uleb(memory_pages);
         }
         if (tbl_imp) {
             s.name(table_import_module); s.name(table_import_field); s.byte(0x01); s.byte(FuncRef); s.byte(0x00);
-            s.uleb(table_offset + table.size());
+            s.uleb((base_imp ? 0 : table_offset) + table.size());
         }
+        if (base_imp) { s.name(table_base_import_module); s.name(table_base_import_field); s.byte(0x03); s.byte(I32); s.byte(0); }
         section(2, s);
     }
     { Buf s; s.uleb(funcs.size()); for (auto &f : funcs) s.uleb(f.type); section(3, s); }
@@ -208,12 +289,15 @@ inline std::vector<uint8_t> Module::encode() const {
         s.uleb(n);
         for (auto &[name, idx] : func_exports) { s.name(name); s.byte(0x00); s.uleb(idx); }
         if (export_memory) { s.name("memory"); s.byte(0x02); s.uleb(0); }
+        const uint32_t first_global = table_base_import_module.empty() ? 0 : 1;  // imported globals come first
         for (uint32_t i = 0; i < globals.size(); i++)
-            if (!globals[i].export_name.empty()) { s.name(globals[i].export_name); s.byte(0x03); s.uleb(i); }
+            if (!globals[i].export_name.empty()) { s.name(globals[i].export_name); s.byte(0x03); s.uleb(first_global + i); }
         section(7, s);
     }
-    if (!table.empty()) {  // one active element segment at table_offset
-        Buf s; s.uleb(1); s.uleb(0); s.byte(0x41); s.sleb(int32_t(table_offset)); s.byte(0x0b);
+    if (!table.empty()) {  // one active element segment at table_offset (or at the imported table base, global 0)
+        Buf s; s.uleb(1); s.uleb(0);
+        if (table_base_import_module.empty()) { s.byte(0x41); s.sleb(int32_t(table_offset)); } else { s.byte(0x23); s.uleb(0); }
+        s.byte(0x0b);
         s.uleb(table.size()); for (auto f : table) s.uleb(f);
         section(9, s);
     }

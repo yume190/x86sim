@@ -19,7 +19,6 @@ static int read_word(void *, uint64_t a, uint32_t *out) {
     if (a == 0x100000004ull) { *out = 0xd65f03c0; return 1; }  // ret
     return 0;
 }
-static uint32_t known(void *, uint64_t) { return 0; }
 
 int main(int argc, char **argv) {
     if (argc != 2) {
@@ -45,7 +44,7 @@ int main(int argc, char **argv) {
                 w |= uint32_t(ch == '1' ? 1 : ch == '0' ? 0 : rng() & 1) << (31 - b);
             }
             g_word = w;
-            a64wasm_batch *batch = a64wasm_translate(nullptr, read_word, known, 0x100000000ull, 1, 1, 1);
+            a64wasm_batch *batch = a64wasm_translate(nullptr, read_word, 0x100000000ull, 1, 1);
             if (const char *e = a64wasm_batch_error(batch)) errors[name + ": " + e]++;
             for (size_t u = 0; u < a64wasm_batch_unsupported(batch); u++) by_op[a64wasm_batch_unsupported_op(batch, u)].insert(name);
             a64wasm_batch_free(batch);

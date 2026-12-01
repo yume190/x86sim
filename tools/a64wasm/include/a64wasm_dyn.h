@@ -1,9 +1,10 @@
 /* a64wasm dynamic translation C API (docs/WASM.md): arm64 code -> WebAssembly modules while the program runs.
- * Used by tools/a64sim. A batch starts at a pc and follows the static successors (branch targets, side exits, call
- * return addresses) up to max_blocks blocks not translated yet; the result is one module that imports env.memory
- * (memory64: guest address == linear address), env.table (funcref) and a64.die(i32, i64), a64.svc(i32),
- * a64.cntpct() -> i64, and puts block i at table element table_base + i. The caller grows the table, instantiates the
- * module and enters each block pc into the pc hash table (abi.h, abi::dyn). */
+ * Used by tools/a64sim. A batch starts at a pc and follows the static successors of its function (branch targets,
+ * side exits, call return addresses; not into callees) up to max_blocks blocks; the result is one module that
+ * imports env.memory (memory64: guest address == linear address), env.table (funcref), env.table_base (i32) and
+ * a64.die(i32, i64), a64.svc(i32), a64.cntpct() -> i64, and puts block i at table element table_base + i. It depends
+ * only on the instruction words read, so one module serves every process: the caller grows the table, instantiates
+ * the module with table_base = the first new element and enters each block pc into the pc hash table (abi.h, abi::dyn). */
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -15,12 +16,12 @@ extern "C" {
 typedef struct a64wasm_batch a64wasm_batch;
 /* reads the instruction word at a guest address; 0 if not readable (the block ends before it) */
 typedef int (*a64wasm_read32_fn)(void *ctx, uint64_t addr, uint32_t *out);
-/* table index of an already translated block at pc, 0 if none */
-typedef uint32_t (*a64wasm_known_fn)(void *ctx, uint64_t pc);
 
 /* checked: bounds-check guest accesses against [kWindowLo, kWindowHi) (a fault instead of touching runtime state) */
-a64wasm_batch *a64wasm_translate(void *ctx, a64wasm_read32_fn read32, a64wasm_known_fn known, uint64_t pc,
-                                 uint32_t table_base, uint32_t max_blocks, int checked);
+a64wasm_batch *a64wasm_translate(void *ctx, a64wasm_read32_fn read32, uint64_t pc, uint32_t max_blocks, int checked);
+/* the runtime module: no imports, exports the pure helpers every batch imports from "rt" (umulh, smulh, udiv32,
+ * udiv64, sdiv32, sdiv64, bswap32, bswap64); compile and instantiate it once, before the first batch */
+const uint8_t *a64wasm_runtime_wasm(size_t *len);
 const uint8_t *a64wasm_batch_wasm(const a64wasm_batch *b, size_t *len);
 size_t a64wasm_batch_blocks(const a64wasm_batch *b);
 uint64_t a64wasm_batch_pc(const a64wasm_batch *b, size_t i);

@@ -1,5 +1,5 @@
 // a64web translator glue: a64wasm's dynamic C API (tools/a64wasm/include/a64wasm_dyn.h) as a wasm32 reactor whose
-// callbacks (read a guest word, is this pc translated) are imported from JS. See web/translator.js.
+// callback (read a guest word) is imported from JS. See web/translator.js.
 #include <stdint.h>
 #include <stdexcept>
 #include <stdlib.h>
@@ -12,11 +12,8 @@
 
 // env.host_read32(addr, out): writes the u32 instruction word at guest address addr to *out, returns 1; 0 if unreadable
 IMPORT("host_read32") extern "C" int host_read32(uint64_t addr, uint32_t *out);
-// env.host_known(pc): table index of an already translated block at pc, 0 if none
-IMPORT("host_known") extern "C" uint32_t host_known(uint64_t pc);
 
 static int read32_cb(void *, uint64_t addr, uint32_t *out) { return host_read32(addr, out); }
-static uint32_t known_cb(void *, uint64_t pc) { return host_known(pc); }
 
 // scratch the helper adapter (helpers.wat) passes v128 operands through: a, b, c, out (16 bytes each), then fpsr
 extern "C" { uint8_t a64_scratch[128]; }
@@ -24,8 +21,17 @@ extern "C" { uint8_t a64_scratch[128]; }
 extern "C" EXPORT("a64_malloc") void *a64_malloc(size_t n) { return malloc(n); }
 extern "C" EXPORT("a64_free") void a64_free(void *p) { free(p); }
 
-extern "C" EXPORT("a64_translate") a64wasm_batch *a64_translate(uint64_t pc, uint32_t table_base, uint32_t max_blocks, int checked) {
-    return a64wasm_translate(nullptr, read32_cb, known_cb, pc, table_base, max_blocks, checked);
+extern "C" EXPORT("a64_translate") a64wasm_batch *a64_translate(uint64_t pc, uint32_t max_blocks, int checked) {
+    return a64wasm_translate(nullptr, read32_cb, pc, max_blocks, checked);
+}
+extern "C" EXPORT("a64_runtime_wasm") const uint8_t *a64_runtime_wasm() {
+    size_t n;
+    return a64wasm_runtime_wasm(&n);
+}
+extern "C" EXPORT("a64_runtime_len") uint32_t a64_runtime_len() {
+    size_t n;
+    a64wasm_runtime_wasm(&n);
+    return uint32_t(n);
 }
 extern "C" EXPORT("a64_batch_wasm") const uint8_t *a64_batch_wasm(const a64wasm_batch *b) {
     size_t n;

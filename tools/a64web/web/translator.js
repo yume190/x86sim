@@ -1,6 +1,7 @@
 // a64web translator: a64translate.wasm (a64wasm's dynamic translator, tools/a64web/translator) + a64helpers.wasm.
 //   const t = await loadTranslator(translatorBytes, helpersBytes);
-//   const r = t.translate(pc, tableBase, readWord, known);   // { wasm, pcs, guestInsns, unsupported }, throws Error on failure
+//   const r = t.translate(pc, readWord);   // { wasm, pcs, guestInsns, unsupported }, throws Error on failure
+//   const runtime = t.runtimeWasm();                        // pure helpers for the "rt" import module
 //   const imports = t.helperImports(guestMemory);            // { vop, crc32, fp, fpv, vint } for the "a64" import module
 const MAX_BLOCKS = 256;
 const CHECKED = 1;
@@ -22,7 +23,6 @@ class Translator {
           t.view().setUint32(out, w >>> 0, true);
           return 1;
         },
-        host_known: (pc) => t.known(pc) >>> 0,
       },
       wasi_snapshot_preview1: wasi,
     });
@@ -35,7 +35,6 @@ class Translator {
   constructor(hmod) {
     this.hmod = hmod;
     this.readWord = null;
-    this.known = null;
   }
 
   view() { return new DataView(this.mem.buffer); }
@@ -47,16 +46,19 @@ class Translator {
     return new TextDecoder().decode(u8.subarray(p, e));
   }
 
-  translate(pc, tableBase, readWord, known) {
+  runtimeWasm() {
+    const p = this.x.a64_runtime_wasm(), len = this.x.a64_runtime_len();
+    return new Uint8Array(this.mem.buffer, p, len);
+  }
+
+  translate(pc, readWord) {
     const x = this.x;
     this.readWord = readWord;
-    this.known = known;
     let b;
     try {
-      b = x.a64_translate(BigInt.asUintN(64, BigInt(pc)), tableBase >>> 0, MAX_BLOCKS, CHECKED);
+      b = x.a64_translate(BigInt.asUintN(64, BigInt(pc)), MAX_BLOCKS, CHECKED);
     } finally {
       this.readWord = null;
-      this.known = null;
     }
     try {
       const err = x.a64_batch_error(b);

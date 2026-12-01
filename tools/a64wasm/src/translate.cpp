@@ -58,16 +58,17 @@ std::unique_ptr<IR::Block> translate_block(uint64_t pc, const std::function<std:
     return block;
 }
 
-void static_successors(const IR::Block &block, std::vector<uint64_t> &out) {
-    terminal_successors(block.GetTerminal(), out);
+void static_successors(const IR::Block &block, std::vector<uint64_t> &out, bool into_calls) {
+    bool call = false;
     for (const IR::Inst &inst : block) {
         switch (inst.GetOpcode()) {
-        case IR::Opcode::PushRSB: out.push_back(pc_of_location(inst.GetArg(0).GetU64())); break;  // a call's return
+        case IR::Opcode::PushRSB: out.push_back(pc_of_location(inst.GetArg(0).GetU64())); call = true; break;  // a call's return
         case IR::Opcode::A64SideExitIf: out.push_back(pc_of_location(inst.GetArg(1).GetU64())); break;
         case IR::Opcode::A64SideExitIfBit: out.push_back(pc_of_location(inst.GetArg(2).GetU64())); break;
         default: break;
         }
     }
+    if (into_calls || !call) terminal_successors(block.GetTerminal(), out);  // a call block's terminal: the callee
 }
 
 Translation translate_program(const MachO &m, const TranslateOptions &opt) {

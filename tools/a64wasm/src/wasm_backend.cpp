@@ -64,7 +64,8 @@ struct Funcs {
     uint32_t fpv = ~0u;     // dynamic mode: a64.fpv(op, a, b, c) -> v128 (a64.fp on every lane)
     uint32_t vint = ~0u;    // dynamic mode: a64.vint(op, a, b) -> v128 (saturating integer NEON; a64wasm_dyn.h)
     std::unordered_map<uint64_t, uint32_t> block_func;  // guest pc -> function index (this module)
-    std::unordered_map<uint64_t, uint32_t> known;       // dynamic mode: guest pc -> table index (earlier modules)
+    // (dynamic mode keeps no table indices of other modules: a batch's wasm depends only on its guest code, so one
+    // compiled module serves every process and run; branches out of the batch go through lookup)
 };
 
 constexpr uint32_t kHelperCount = 15;  // die .. start
@@ -1522,8 +1523,7 @@ struct Emitter {
         if (opt.tail_calls && it != F.block_func.end()) { c.return_call(it->second); return; }
         st_store64_imm(abi::kPC, pc);
         if (opt.tail_calls && L.m64) {
-            if (auto k = F.known.find(pc); k != F.known.end()) { c.i32c(int32_t(k->second)); c.return_call_indirect(F.t_void); return; }
-            dispatch_indirect();  // translated later, maybe: look it up each time
+            dispatch_indirect();  // another batch's block (or not translated yet): the pc hash table finds it
             return;
         }
         c.ret();
@@ -1957,9 +1957,32 @@ std::vector<uint8_t> emit_module(const MachO &m, const Translation &t, const Bac
     return bytes;
 }
 
+// the pure helpers a batch imports from the runtime module ("rt"): their index slot in F, type and export name
+struct DynHelper { uint32_t *idx; uint32_t type; const char *name; };
+static std::vector<DynHelper> dyn_runtime_helpers(Module &mod, Funcs &F) {
+    const auto i64i64_i64 = mod.type({{I64, I64}, {I64}}), i32i32_i32 = mod.type({{I32, I32}, {I32}});
+    return {{&F.umulh, i64i64_i64, "umulh"}, {&F.smulh, i64i64_i64, "smulh"}, {&F.udiv32, i32i32_i32, "udiv32"},
+            {&F.udiv64, i64i64_i64, "udiv64"}, {&F.sdiv32, i32i32_i32, "sdiv32"}, {&F.sdiv64, i64i64_i64, "sdiv64"},
+            {&F.bswap32, mod.type({{I32}, {I32}}), "bswap32"}, {&F.bswap64, mod.type({{I64}, {I64}}), "bswap64"}};
+}
+
+// The runtime module of dynamic mode: the helpers every batch imports, compiled once per engine.
+std::vector<uint8_t> emit_dyn_runtime() {
+    Module mod;
+    mod.export_memory = false;
+    Funcs F;
+    for (const auto &h : dyn_runtime_helpers(mod, F)) {
+        *h.idx = mod.func_index(mod.funcs.size());
+        Function f; f.type = h.type; f.name = h.name;
+        mod.funcs.push_back(std::move(f));
+        mod.func_exports.push_back({h.name, *h.idx});
+    }
+    emit_math_helpers(mod, F);
+    return mod.encode();
+}
+
 // ---- dynamic mode: one module per batch of blocks, translated while the program runs (a64sim)
-DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, IR::Block *>> &blocks, uint32_t table_base,
-                          const std::unordered_map<uint64_t, uint32_t> &known, const BackendOptions &opt) {
+DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, IR::Block *>> &blocks, const BackendOptions &opt) {
     namespace dyn = abi::dyn;
     Layout L;
     L.m64 = true;
@@ -1972,7 +1995,8 @@ DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, IR::Block *>> &b
     mod.export_memory = false;
     mod.table_import_module = "env";
     mod.table_import_field = "table";
-    mod.table_offset = table_base;
+    mod.table_base_import_module = "env";
+    mod.table_base_import_field = "table_base";
     Funcs F;
     F.t_void = mod.type({{}, {}});
     F.die = mod.import_func("a64", "die", {{I32, I64}, {}});
@@ -1983,20 +2007,11 @@ DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, IR::Block *>> &b
     F.fph = mod.import_func("a64", "fp", {{I32, I64, I64, I64}, {I64}});
     F.fpv = mod.import_func("a64", "fpv", {{I32, V128, V128, V128}, {V128}});
     F.vint = mod.import_func("a64", "vint", {{I32, V128, V128}, {V128}});
-    F.known = known;
-    const auto i64i64_i64 = mod.type({{I64, I64}, {I64}}), i32i32_i32 = mod.type({{I32, I32}, {I32}});
-    struct H { uint32_t *idx; uint32_t type; const char *name; };
-    const H helpers[] = {
-        {&F.lookup, mod.type({{I64}, {I32}}), "lookup"}, {&F.umulh, i64i64_i64, "umulh"}, {&F.smulh, i64i64_i64, "smulh"},
-        {&F.udiv32, i32i32_i32, "udiv32"}, {&F.udiv64, i64i64_i64, "udiv64"}, {&F.sdiv32, i32i32_i32, "sdiv32"},
-        {&F.sdiv64, i64i64_i64, "sdiv64"}, {&F.bswap32, mod.type({{I32}, {I32}}), "bswap32"},
-        {&F.bswap64, mod.type({{I64}, {I64}}), "bswap64"}};
-    for (auto &h : helpers) {
-        *h.idx = mod.func_index(mod.funcs.size());
-        Function f; f.type = h.type; f.name = h.name;
-        mod.funcs.push_back(std::move(f));
-    }
-    emit_math_helpers(mod, F);
+    // umulh .. bswap64 live once in the runtime module (emit_dyn_runtime): compiled into every batch they were
+    // nine more functions per module for Cranelift. lookup (every branch out of the batch) stays a local call.
+    for (const auto &h : dyn_runtime_helpers(mod, F)) *h.idx = mod.import_func("rt", h.name, mod.types[h.type]);
+    F.lookup = mod.func_index(mod.funcs.size());
+    { Function f; f.type = mod.type({{I64}, {I32}}); f.name = "lookup"; mod.funcs.push_back(std::move(f)); }
     {  // lookup(pc i64) -> i32: the host's open-addressing table at kHash (0: not translated)
         Function &f = mod.funcs[F.lookup - mod.imports.size()];
         Code &c = f.code;
@@ -2020,6 +2035,7 @@ DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, IR::Block *>> &b
         mod.table.push_back(F.block_func[pc]);
         out.pcs.push_back(pc);
         Function f; f.type = F.t_void;
+        f.code.track_calls = true;
         char name[32];
         snprintf(name, sizeof name, "b_%llx", (unsigned long long)pc);
         f.name = name;
@@ -2042,9 +2058,13 @@ DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, IR::Block *>> &b
             out.unsupported.push_back({pc, err.what()});
             f.locals.clear();
             f.code.b.clear();
+            f.code.calls.clear();
             f.code.i32c(kMsgUnsupported); f.code.i64c(int64_t(pc)); f.code.call(F.die);
         }
     }
+    // Wasmtime emits host-call trampolines for declared signatures even when their imports are unused.
+    // Compact both imports and types after emission, retaining only the calls this batch actually makes.
+    mod.prune_unused_imports();
     out.wasm = mod.encode();
     return out;
 }

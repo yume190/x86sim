@@ -45,7 +45,9 @@ constexpr uint64_t kTbiMask = 0x00ffffffffffffffull;
 namespace dyn {
 constexpr uint64_t kState = 0x10000;            // CpuState
 constexpr uint64_t kHash = 0x100000;            // pc -> table index: kHashSlots x {u64 pc (0 = empty), u32 index, u32 0}
-constexpr uint32_t kHashBits = 20;
+// 4M slots (64 MB): every branch out of a batch probes this table, so SpringBoard's ~2M blocks must stay below the
+// 3/4 load where the host stops inserting (a64sim vm.rs hash_insert)
+constexpr uint32_t kHashBits = 22;
 constexpr uint64_t kHashSlots = 1ull << kHashBits;
 constexpr uint64_t kWindowLo = 0x100000000ull;  // guest accesses outside [kWindowLo, kWindowHi) fault
 // 64 GB: the dyld cache window and the arm64 commpage (0xFFFFFC000). The browser build (tools/a64web) has a 16 GB

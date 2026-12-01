@@ -254,6 +254,7 @@ fn run_image(s: &mut Start) -> Result<i32> {
     linker.define(&store, "env", "memory", memory)?;
     linker.define(&store, "env", "table", table)?;
     vm::link_imports(&mut linker)?;
+    vm::link_runtime(&mut store, &mut linker)?;
     {
         let h = store.data_mut();
         h.mem = mem;
