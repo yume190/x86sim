@@ -93,6 +93,14 @@ int main(int argc, char **argv) {
     count = TASK_AUDIT_TOKEN_COUNT;
     kern_return_t info = task_info(taskname, TASK_AUDIT_TOKEN, (task_info_t)&audit, &count);
     printf("task name: kr=%d valid=%d audit=%d pid=%d\n", kr, MACH_PORT_VALID(taskname), info, audit.val[5] == (unsigned)getpid());
+    // one task-name port per task: a second lookup names the same port with one more reference (backboardd matches
+    // CoreAnimation's context owner against its HID clients by this name)
+    mach_port_t taskname2 = MACH_PORT_NULL;
+    mach_port_get_refs(mach_task_self(), taskname, MACH_PORT_RIGHT_SEND, &before);
+    kr = task_name_for_pid(mach_task_self(), getpid(), &taskname2);
+    mach_port_get_refs(mach_task_self(), taskname, MACH_PORT_RIGHT_SEND, &after);
+    printf("task name again: kr=%d same=%d refs=%d\n", kr, taskname2 == taskname, after == before + 1);
+    mach_port_deallocate(mach_task_self(), taskname2);
     mach_port_deallocate(mach_task_self(), taskname);
     mach_port_t timer = timer_create();
     printf("timer create: valid=%d\n", MACH_PORT_VALID(timer));

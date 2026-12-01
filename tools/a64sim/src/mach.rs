@@ -242,6 +242,9 @@ pub struct Mach {
     iokit_ports: [Option<PortId>; 5],
     /// Only armed timers, ordered by deadline within each task; cancelled timers leave no stale entries.
     timers: HashMap<Task, BinaryHeap<Reverse<(u64, PortId)>>>,
+    /// XNU's one task-name port per task: every task_name_for_pid of a task names the same port, so clients that
+    /// obtain it separately (CoreAnimation's context owner, a HID event-system connection) compare equal
+    task_names: HashMap<Task, PortId>,
 }
 
 // ---- the name space ------------------------------------------------------------------------------------------------
@@ -298,6 +301,9 @@ impl Mach {
         self.names.clear();
         self.by_port.clear();
         self.timers.remove(&t);
+        if let Some(p) = self.task_names.remove(&t) {
+            self.destroy_port(p);
+        }
     }
     /// a new port served by the host
     pub fn service_port(&mut self, s: Service) -> u32 {
@@ -2213,10 +2219,17 @@ fn h_task_name_for_pid(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
         return Ok(());
     }
     let mut mm = mach(c);
-    let p = mm.new_port();
-    mm.ports[p].kobj = Some(crate::sys::TASK_PORT as u32);
-    mm.ports[p].task = Some(pid);
-    mm.ports[p].sends = 1;
+    let p = match mm.task_names.get(&pid) {
+        Some(&p) => p,
+        None => {
+            let p = mm.new_port();
+            mm.ports[p].kobj = Some(crate::sys::TASK_PORT as u32);
+            mm.ports[p].task = Some(pid);
+            mm.task_names.insert(pid, p);
+            p
+        }
+    };
+    mm.ports[p].sends += 1;
     let name = mm.copyout(Some((p, Right::Send)));
     c.data().mem.w32(at, name);
     ret(c, KERN_SUCCESS);

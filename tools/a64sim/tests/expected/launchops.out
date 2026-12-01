@@ -10,6 +10,7 @@ thread neon: kr=0 count=132
 thread state short: kr=4 count=0
 bootstrap copies: same=1 refs=1
 task name: kr=0 valid=1 audit=0 pid=1
+task name again: kr=0 same=1 refs=1
 timer create: valid=1
 timer arm: 0
 timer receive: kr=0 size=48 id=0 local=1
