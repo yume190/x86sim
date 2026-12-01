@@ -462,12 +462,12 @@ assistantd null-pointer fault still occurs. This verifies home rendering, not ye
 The final VM/FP16 runner passes 76 suite checks, including all 3344 FP16 Native oracle rows (rounding/FZ16/DN,
 FPSR/NZCV, and RenderBox encoding `0x2eca2580`). `vmregions` matches all 17 Native rows, covering CoreAnimation's
 147456-byte allocation at offset 32; allocator-chosen malloc tags are not fixed, while explicit tags are checked.
-Native app launch/Home interaction is under verification. The first click test exposed the blocking-read issue
+The native app launch/Home checks below exposed several issues. The first click test exposed the blocking-read issue
 described above. A second issue was simhid's 8-bit `Boolean` constructor parameters where IOKit requires 32-bit
 `boolean_t`; the shared declarations and `hidevents` regression fix that ABI mismatch. The suite passes 78 checks
 with its Native HID reference running inside an existing Apple simulator. The temporary revised framework was
 built for Mac comparison; Linux execution is unavailable here, and the existing Linux shim build path now packages
-the shared header. The new integrated interaction run has not yet verified app launch/Home. The successful home boot artifacts are in
+the shared header. The successful home boot artifacts are in
 `tools/a64sim/target/work/renderbox-vm-boot-qnq0ai1q/` (`frame.png`, `command.json`, `result.json`, `stderr.log`).
 
 The next input investigation found a Mach port-set defect: `mach_port_insert_member` removed every previous
@@ -475,8 +475,21 @@ membership, behaving like `mach_port_move_member`. CFRunLoop inserts the same wa
 so creating another mode could strand an earlier mode's wake-up messages. Ports now retain multiple memberships;
 extract removes only the named membership, destroying one set preserves the others, and move replaces all of them.
 The bounded `mach` regression verifies message delivery through both sets, duplicate/missing membership errors,
-set destruction and moving/detaching against the Native implementation. App launch/Home still requires an integrated
-interaction check; the queued-message observations alone do not prove that HID reached SpringBoard.
+set destruction and moving/detaching against the Native implementation.
+
+**App launch and Home [measured, native `a64view` window on wasmtime, macOS arm64].** Touches still never reached
+SpringBoard: backboardd hit-tested them and called `-[BKHIDClientConnectionManager sendEvent:toClientTaskPort:]`,
+whose map is keyed by the task-name port of each HID client, and found no client (logged only at debug level).
+`task_name_for_pid` made a new port on every call, so CoreAnimation's context owner and the HID connection named
+SpringBoard by different ports. The Home button worked because backboardd routes it by pid. Each task now has one
+task-name port (`launchops` checks a repeated lookup; Native and a64sim give `same=1 refs=1`). With that fix,
+tapping Settings in the window launches Preferences (image ready 34 s after the tap); its first frame appears about
+3 minutes after the tap: title, Apple Account and the setting rows. The Home button then returns to the home screen.
+Remaining differences: the row icons stay gray placeholders, and the floating search field is drawn over the last
+row without the blur behind it (as the home wallpaper is black). Time is spent compiling: SpringBoard's boot
+compiled 76,095 translated batches, 215 s of its 253 s CPU in Cranelift. Evidence:
+`tools/a64sim/target/work/native-interaction-b39e2ejl/` (`home-before-tap-window.png`, `app-after-tap-4m-window.png`,
+`home-after-app-window.png`).
 
 Build and run (macOS arm64). The runtime is the one `runtime-fetch.py` downloads, as in x86Sim (no Mac, no Apple
 ID; needs `ipsw` and 7-Zip). The suite passes on it (42/42, iOS 27.2 24B8117); with 26 checks it passed the same on
