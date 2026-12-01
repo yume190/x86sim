@@ -3,7 +3,7 @@
 
 const MOVE_RECEIVE = 16, MOVE_SEND = 17, MOVE_SEND_ONCE = 18, COPY_SEND = 19, MAKE_SEND = 20, MAKE_SEND_ONCE = 21;
 const RIGHT_SEND = 0, RIGHT_RECEIVE = 1, RIGHT_SEND_ONCE = 2, RIGHT_PORT_SET = 3, RIGHT_DEAD_NAME = 4;
-const SUCCESS = 0, INVALID_ARGUMENT = 4, NOT_IN_SET = 12, NAME_EXISTS = 13, INVALID_NAME = 15,
+const SUCCESS = 0, INVALID_ARGUMENT = 4, ALREADY_IN_SET = 11, NOT_IN_SET = 12, NAME_EXISTS = 13, INVALID_NAME = 15,
   INVALID_RIGHT = 17, INVALID_VALUE = 18;
 const SEND_MSG = 1n, RCV_MSG = 2n, RCV_LARGE = 4n, RCV_LARGE_IDENTITY = 8n, RCV_TIMEOUT = 0x100n,
   MSG_VECTOR = 0x1_0000_0000n;
@@ -144,7 +144,7 @@ export class Mach {
     }
   }
   newPort() {
-    this.ports.push({ alive: true, q: [], set: null, recvName: null, receiver: this.cur, sends: 0, sonces: 0, mscount: 0,
+    this.ports.push({ alive: true, q: [], sets: [], recvName: null, receiver: this.cur, sends: 0, sonces: 0, mscount: 0,
       seqno: 0, ctx: 0n, qlimit: 5, nsreq: null, dnreqs: [], kobj: null });
     return this.ports.length - 1;
   }
@@ -196,7 +196,7 @@ export class Mach {
     if (disp === MOVE_RECEIVE && e.recv) {
       e.recv = false;
       port.recvName = null;
-      this.leaveSet(p);
+      this.leaveSets(p);
       r = MOVE_RECEIVE;
     } else if (disp === COPY_SEND && e.send > 0) {
       port.sends++;
@@ -286,16 +286,17 @@ export class Mach {
     if (port.alive) this.enqueue(to, header(id, body), MOVE_SEND_ONCE, null, []);
     else port.sonces = Math.max(0, port.sonces - 1);
   }
-  leaveSet(p) {
-    const s = this.ports[p].set;
-    this.ports[p].set = null;
-    if (s !== null && this.sets[s] !== null) this.sets[s] = this.sets[s].filter((q) => q !== p);
+  leaveSets(p) {
+    for (const s of this.ports[p].sets) {
+      if (this.sets[s] !== null) this.sets[s] = this.sets[s].filter((q) => q !== p);
+    }
+    this.ports[p].sets = [];
   }
   destroyPort(p) {
     const port = this.ports[p];
     if (!port.alive) return;
     port.alive = false;
-    this.leaveSet(p);
+    this.leaveSets(p);
     if (port.recvName !== null) {
       const me = this.cur, n = port.recvName;
       this.ring(port.receiver);
@@ -601,7 +602,7 @@ export class Mach {
       case RIGHT_PORT_SET:
         if (e.set === null) return INVALID_RIGHT;
         if (delta < 0) {
-          for (const p of this.sets[e.set] ?? []) this.ports[p].set = null;
+          for (const p of this.sets[e.set] ?? []) this.ports[p].sets = this.ports[p].sets.filter((s) => s !== e.set);
           this.sets[e.set] = null;
           e.set = null;
           this.put(n, e);
@@ -765,15 +766,24 @@ function hExtractRight(c) {
 function hMember(c, i) {
   const mm = c.mach, member = low(c.x(1)), set = low(c.x(2)), e = mm.entry(member);
   if (!e || !e.recv || e.port === null) { c.ret(INVALID_RIGHT); return; }
+  const name = thunkName(c, i), insert = name.includes('insert_member'), extract = name.includes('extract_member');
+  if (!set && (insert || extract)) { c.ret(INVALID_RIGHT); return; }
   const p = e.port, s = set ? mm.entry(set)?.set : null;
   if (set && (s === null || s === undefined)) { c.ret(INVALID_RIGHT); return; }
-  if (thunkName(c, i).includes('extract_member')) {
-    if (mm.ports[p].set === null || mm.ports[p].set !== s) { c.ret(NOT_IN_SET); return; }
-    mm.leaveSet(p);
+  if (extract) {
+    if (!mm.ports[p].sets.includes(s)) { c.ret(NOT_IN_SET); return; }
+    mm.ports[p].sets = mm.ports[p].sets.filter((q) => q !== s);
+    mm.sets[s] = mm.sets[s].filter((q) => q !== p);
+  } else if (insert && mm.ports[p].sets.includes(s)) {
+    c.ret(ALREADY_IN_SET);
+    return;
+  } else if (s === null && !mm.ports[p].sets.length) {
+    c.ret(NOT_IN_SET);
+    return;
   } else {
-    mm.leaveSet(p);
+    if (!insert) mm.leaveSets(p);
     if (s !== null) {
-      mm.ports[p].set = s;
+      mm.ports[p].sets.push(s);
       (mm.sets[s] ??= []).push(p);
     }
   }
@@ -824,7 +834,7 @@ function hGetAttributes(c) {
   if (!e) { c.ret(INVALID_NAME); return; }
   if (e.port === null || !e.recv) { c.ret(INVALID_RIGHT); return; }
   const p = mm.ports[e.port];
-  const status = [Number(p.set !== null), p.seqno, p.mscount, p.qlimit, p.q.length, p.sonces,
+  const status = [Number(p.sets.length > 0), p.seqno, p.mscount, p.qlimit, p.q.length, p.sonces,
     Number(p.sends > 0), 0, Number(p.nsreq !== null), 0];
   let words;
   switch (flavor) {
