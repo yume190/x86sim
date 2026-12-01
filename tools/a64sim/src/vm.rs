@@ -41,9 +41,11 @@ pub const CHECKED: i32 = 1;
 
 /// Native unwind registration is quadratic in libunwind when thousands of small modules are unloaded. Disable it
 /// by default; A64SIM_NATIVE_UNWIND=1 restores it for system-unwinder debugging. Wasmtime's Wasm backtraces still
-/// use its required frame pointers. The other compiler defaults stay intact unless explicitly selected, and
-/// Wasmtime includes these settings in its disk-cache key.
+/// use its required frame pointers. Eager table initialization removes the lazy-funcref slow path from every
+/// cross-batch tail call; block_at reads every new entry anyway. A serialized module records these settings, and
+/// one compiled with others is recompiled (xcache.rs).
 pub fn configure(cfg: &mut Config) -> Result<()> {
+    cfg.table_lazy_init(false);
     cfg.native_unwind_info(match std::env::var("A64SIM_NATIVE_UNWIND").as_deref() {
         Ok("1") => true,
         Ok("0") | Err(std::env::VarError::NotPresent) => false,

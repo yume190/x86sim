@@ -1506,15 +1506,29 @@ struct Emitter {
     // ---- terminals
     void dispatch_indirect() {  // pc is in the state
         if (!opt.tail_calls) { c.ret(); return; }
+        if (L.m64) {
+            // Keep the probe in the transferring block: a helper call forces another Wasm frame and reloads vmctx.
+            namespace dyn = abi::dyn;
+            const uint32_t pc = local(I64), slot = local(I64), entry = local(I64), key = local(I64), target = local(I32);
+            st_load64(abi::kPC); c.set(pc);
+            c.get(pc); c.i64c(2); c.op(op::i64_shr_u); c.i64c(int64_t(dyn::kHashMul)); c.op(op::i64_mul);
+            c.i64c(64 - dyn::kHashBits); c.op(op::i64_shr_u); c.set(slot);
+            c.loop();
+            c.get(slot); c.i64c(4); c.op(op::i64_shl); c.i64c(int64_t(dyn::kHash)); c.op(op::i64_add); c.tee(entry);
+            c.i64_load(); c.tee(key); c.get(pc); c.op(op::i64_eq);
+            c.if_();
+            c.get(entry); c.i32_load(8); c.tee(target); c.op(op::i32_eqz);
+            c.if_(); c.ret(); c.end();
+            c.get(target); c.return_call_indirect(F.t_void);
+            c.end();
+            c.get(key); c.op(op::i64_eqz); c.if_(); c.ret(); c.end();
+            c.get(slot); c.i64c(1); c.op(op::i64_add); c.i64c(int64_t(dyn::kHashSlots - 1)); c.op(op::i64_and); c.set(slot);
+            c.br(0); c.end();
+            c.unreachable();
+            return;
+        }
         st_load64(abi::kPC);
         c.call(F.lookup);
-        if (L.m64) {  // dynamic mode: index 0 = not translated yet: back to the host, which translates the pc
-            const uint32_t t = local(I32);
-            c.tee(t);
-            c.op(op::i32_eqz);
-            c.if_(); c.ret(); c.end();
-            c.get(t);
-        }
         c.return_call_indirect(F.t_void);
     }
     void link(uint64_t pc) {
@@ -2007,28 +2021,8 @@ DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, IR::Block *>> &b
     F.fph = mod.import_func("a64", "fp", {{I32, I64, I64, I64}, {I64}});
     F.fpv = mod.import_func("a64", "fpv", {{I32, V128, V128, V128}, {V128}});
     F.vint = mod.import_func("a64", "vint", {{I32, V128, V128}, {V128}});
-    // umulh .. bswap64 live once in the runtime module (emit_dyn_runtime): compiled into every batch they were
-    // nine more functions per module for Cranelift. lookup (every branch out of the batch) stays a local call.
+    // umulh .. bswap64 live once in the runtime module (emit_dyn_runtime), avoiding their compilation per batch.
     for (const auto &h : dyn_runtime_helpers(mod, F)) *h.idx = mod.import_func("rt", h.name, mod.types[h.type]);
-    F.lookup = mod.func_index(mod.funcs.size());
-    { Function f; f.type = mod.type({{I64}, {I32}}); f.name = "lookup"; mod.funcs.push_back(std::move(f)); }
-    {  // lookup(pc i64) -> i32: the host's open-addressing table at kHash (0: not translated)
-        Function &f = mod.funcs[F.lookup - mod.imports.size()];
-        Code &c = f.code;
-        f.locals = {I64, I64};  // 1: slot 2: entry address
-        c.get(0); c.i64c(2); c.op(op::i64_shr_u); c.i64c(int64_t(dyn::kHashMul)); c.op(op::i64_mul);
-        c.i64c(64 - dyn::kHashBits); c.op(op::i64_shr_u); c.set(1);
-        c.loop();
-        c.get(1); c.i64c(4); c.op(op::i64_shl); c.i64c(int64_t(dyn::kHash)); c.op(op::i64_add); c.tee(2);
-        c.i64_load(); c.get(0); c.op(op::i64_eq);
-        c.if_(); c.get(2); c.i32_load(8); c.ret(); c.end();
-        c.get(2); c.i64_load(); c.op(op::i64_eqz);
-        c.if_(); c.i32c(0); c.ret(); c.end();
-        c.get(1); c.i64c(1); c.op(op::i64_add); c.i64c(int64_t(dyn::kHashSlots - 1)); c.op(op::i64_and); c.set(1);
-        c.br(0);
-        c.end();
-        c.unreachable();
-    }
     DynModule out;
     for (auto &[pc, b] : blocks) {
         F.block_func[pc] = mod.func_index(mod.funcs.size());
