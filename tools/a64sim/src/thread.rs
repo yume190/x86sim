@@ -27,7 +27,7 @@ const STACK_SIZE: u64 = 1 << 20;
 static WQ_REUSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
     !std::env::var("A64SIM_WQ_REUSE").is_ok_and(|value| value == "0"));
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Wait {
     Mutex(u64),
     Cond(u64),
@@ -125,6 +125,8 @@ pub struct Threads {
     cpu_started: Option<u64>,
     callback_return: u64,
     once_active: HashMap<u64, usize>,
+    /// Only contended locks enter this map; uncontended unlocks never scan threads.
+    lock_waiters: HashMap<Wait, usize>,
     /// when the wait graph last got this process's thread snapshot (A64SIM_WAITGRAPH)
     snapshot_at: Option<Instant>,
 }
@@ -456,7 +458,16 @@ pub(crate) fn wake(h: &mut Host, w: Wait, n: usize) -> usize {
             }
         }
     }
+    if matches!(w, Wait::Mutex(_) | Wait::UnfairLock(_) | Wait::RwLock(_)) && k != 0 {
+        let count = h.sys.th.lock_waiters.get_mut(&w).expect("blocked lock waiter count");
+        *count -= k;
+        if *count == 0 { h.sys.th.lock_waiters.remove(&w); }
+    }
     k
+}
+
+fn wake_lock(h: &mut Host, w: Wait, n: usize) {
+    if !h.sys.th.lock_waiters.is_empty() && h.sys.th.lock_waiters.contains_key(&w) { wake(h, w, n); }
 }
 
 /// blocks the running thread on `w`: its svc runs again when it is woken (or at the deadline)
@@ -469,6 +480,9 @@ pub(crate) fn block_described(c: &mut Caller<'_, Host>, w: Wait, deadline: Optio
     describe: impl FnOnce(&Host) -> Option<String>) {
     let h = c.data_mut();
     let cur = h.sys.th.cur;
+    if matches!(w, Wait::Mutex(_) | Wait::UnfairLock(_) | Wait::RwLock(_)) {
+        *h.sys.th.lock_waiters.entry(w).or_default() += 1;
+    }
     let t = &mut h.sys.th.list[cur];
     t.status = Status::Blocked(w, deadline);
     t.woken = false;
@@ -899,7 +913,7 @@ fn mutex_try(c: &Caller<'_, Host>, a: u64) -> Option<u64> {
 }
 fn h_mutex_lock(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let a = x(c, 0);
-    take_wake(c);
+    if c.data().sys.th.list[cur(c)].woken { take_wake(c); }
     match mutex_try(c, a) {
         Some(r) => ret(c, r),
         None => block(c, Wait::Mutex(a), None),
@@ -921,7 +935,7 @@ fn mutex_release(h: &mut Host, a: u64, all: bool) -> u32 {
     }
     m.w32(a + 8, 0);
     m.w32(a + 12, 0);
-    wake(h, Wait::Mutex(a), 1);
+    wake_lock(h, Wait::Mutex(a), 1);
     n
 }
 fn h_mutex_unlock(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
@@ -990,16 +1004,17 @@ fn h_cond_signal(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
 }
 /// pthread_rwlock_t: +8 writer (thread index + 1), +12 readers
 fn h_rwlock(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
-    let name = c.data().sys.thunks[i as usize].name.clone();
+    let name = &c.data().sys.thunks[i as usize].name;
+    let (try_, unlock, read, write) = (name.contains("try"), name.contains("unlock"),
+        name.contains("rdlock"), name.contains("wrlock"));
     let (a, m, me) = (x(c, 0), mem(c), cur(c) as u32 + 1);
     let (w, r) = (m.r32(a + 8), m.r32(a + 12));
-    take_wake(c);
-    let try_ = name.contains("try");
-    if name.contains("unlock") {
+    if c.data().sys.th.list[cur(c)].woken { take_wake(c); }
+    if unlock {
         if w == me { m.w32(a + 8, 0) } else if r > 0 { m.w32(a + 12, r - 1) }
-        wake(c.data_mut(), Wait::RwLock(a), usize::MAX);
+        wake_lock(c.data_mut(), Wait::RwLock(a), usize::MAX);
         ret(c, 0);
-    } else if name.contains("rdlock") {
+    } else if read {
         if w == 0 {
             m.w32(a + 12, r + 1);
             ret(c, 0);
@@ -1008,7 +1023,7 @@ fn h_rwlock(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
         } else {
             block(c, Wait::RwLock(a), None);
         }
-    } else if name.contains("wrlock") {
+    } else if write {
         if w == 0 && r == 0 {
             m.w32(a + 8, me);
             ret(c, 0);
@@ -1025,20 +1040,46 @@ fn h_rwlock(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
 
 // ---- os_unfair_lock (libplatform): the lock word holds the owner's thread port --------------------------------------
 
+fn h_unfair_acquire(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
+    let l = x(c, 0);
+    let (m, me) = (mem(c), c.data().sys.th.list[cur(c)].port);
+    let held = m.r32(l);
+    if c.data().sys.th.list[cur(c)].woken { take_wake(c); }
+    if held == 0 {
+        m.w32(l, me);
+        ret(c, 0);
+    } else if held == me {
+        bail!("unfair lock at lr {:#x}: lock {l:#x} already held by this thread (deadlock)", x(c, 30));
+    } else {
+        block(c, Wait::UnfairLock(l), None);
+    }
+    Ok(())
+}
+
+fn h_unfair_release(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
+    let l = x(c, 0);
+    mem(c).w32(l, 0);
+    wake_lock(c.data_mut(), Wait::UnfairLock(l), 1);
+    ret(c, 0);
+    Ok(())
+}
+
 fn h_unfair_lock(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
-    let name = c.data().sys.thunks[i as usize].name.clone();
+    let name = &c.data().sys.thunks[i as usize].name;
+    let (recursive, unlock, trylock, assert, no_tsd) = (name.contains("recursive"), name.contains("unlock"),
+        name.contains("trylock"), name.contains("assert"), name.contains("no_tsd"));
     let l = x(c, 0);
     let (m, me) = (mem(c), c.data().sys.th.list[cur(c)].port);
     let held = m.r32(l);
     take_wake(c);
-    if name.contains("recursive") {  // { os_unfair_lock lock; uint32_t count }
+    if recursive {  // { os_unfair_lock lock; uint32_t count }
         let count = m.r32(l + 4);
-        if name.contains("unlock") {
+        if unlock {
             if count > 0 {
                 m.w32(l + 4, count - 1);
             } else {
                 m.w32(l, 0);
-                wake(c.data_mut(), Wait::UnfairLock(l), 1);
+                wake_lock(c.data_mut(), Wait::UnfairLock(l), 1);
             }
             ret(c, 1);
         } else if held == me {
@@ -1047,27 +1088,27 @@ fn h_unfair_lock(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
         } else if held == 0 {
             m.w32(l, me);
             ret(c, 1);
-        } else if name.contains("trylock") {
+        } else if trylock {
             ret(c, 0);
         } else {
             block(c, Wait::UnfairLock(l), None);
         }
-    } else if name.contains("unlock") {
+    } else if unlock {
         m.w32(l, 0);
-        wake(c.data_mut(), Wait::UnfairLock(l), 1);
+        wake_lock(c.data_mut(), Wait::UnfairLock(l), 1);
         ret(c, 0);
-    } else if name.contains("trylock") {
+    } else if trylock {
         if held == 0 {
             m.w32(l, me);
         }
         ret(c, (held == 0) as u64);
-    } else if name.contains("assert") {
+    } else if assert {
         ret(c, 0);
     } else if held == 0 {
-        m.w32(l, if name.contains("no_tsd") { x(c, 2) as u32 } else { me });
+        m.w32(l, if no_tsd { x(c, 2) as u32 } else { me });
         ret(c, 0);
     } else if held == me {
-        bail!("{name} at lr {:#x}: lock {l:#x} already held by this thread (deadlock)", x(c, 30));
+        bail!("{} at lr {:#x}: lock {l:#x} already held by this thread (deadlock)", c.data().sys.thunks[i as usize].name, x(c, 30));
     } else {
         block(c, Wait::UnfairLock(l), None);
     }
@@ -1442,8 +1483,9 @@ pub fn handler(b: &str) -> Option<Handler> {
         "pthread_cond_wait" | "pthread_cond_timedwait" | "pthread_cond_timedwait_relative_np" => h_cond_wait,
         "pthread_cond_signal" | "pthread_cond_broadcast" | "pthread_cond_signal_thread_np" => h_cond_signal,
         s if s.starts_with("pthread_rwlock_") => h_rwlock,
+        "os_unfair_lock_lock" | "os_unfair_lock_lock_with_options" | "os_nospin_lock_lock" => h_unfair_acquire,
+        "os_unfair_lock_unlock" | "os_nospin_lock_unlock" => h_unfair_release,
         s if s.starts_with("os_unfair_lock") || s.starts_with("os_unfair_recursive_lock") => h_unfair_lock,
-        "os_nospin_lock_lock" | "os_nospin_lock_unlock" => h_unfair_lock,
         "ulock_wait" | "ulock_wait2" => h_ulock_wait,
         "ulock_wake" => h_ulock_wake,
         "pthread_dependency_init_np" | "pthread_dependency_fulfill_np" | "pthread_dependency_wait_np" => h_dependency,
