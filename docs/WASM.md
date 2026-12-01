@@ -309,7 +309,7 @@ flowchart TD
 | where the time goes, caches warm | - | validating and loading 624 translations 18 ms; loading 624 compiled modules 83 ms |
 | neonfp (4000 cases in one 157,000-instruction function): caches warm / empty / off | - | 0.19 s / 8.80 s / 8.53 s |
 
-**Caches.** Both in `$A64SIM_CACHE_DIR` (default `~/.cache/a64sim`; `A64SIM_CACHE=0` turns both off):
+**Caches.** In `$A64SIM_CACHE_DIR` (default `~/.cache/a64sim`; `A64SIM_CACHE=0` turns them off):
 
 - `translations/` (`tools/a64sim/src/xcache.rs`): a batch's wasm depends only on the instruction words the
   translator read, the batch settings and the translator build. The module has no table position in it (it imports
@@ -320,9 +320,19 @@ flowchart TD
   re-translated 1 of 624 batches and printed the new text). The directory is per translator build (an FNV hash of the
   static libraries `build.rs` links), with separate batch, checked-access and fusion settings below it. Stale build
   directories are renamed aside and removed on a background thread. hello: 10 MB.
-- `modules/`: wasmtime's own cache (`Config::cache`), keyed by the SHA-256 of a module's bytes and the compiler's
-  settings: the module of a translation hit is loaded, not compiled. Within one a64sim, a batch's compiled module is
-  shared by every process that reaches it. hello: 12 MB (zstd).
+- compiled modules, beside the translations: a translation records its wasm's SHA-256 when it is saved, and the
+  module Cranelift compiled from it is serialized under that digest (`<digest>.cmod`). A disk hit mmaps it
+  (`Module::deserialize_file`: no hashing, no decompression; a different wasmtime or engine setting recompiles and
+  replaces it). `A64SIM_MODULE_CACHE=0` turns this store off. Within one a64sim, a batch's compiled module is shared
+  by every process that reaches it, and a pc whose batch is already translated skips the interpreter tier. This
+  replaced wasmtime's `Config::cache`, which hashed, decompressed and rewrote statistics files on every hit: cgdraw
+  warm module loads 296 -> 101 ms, real 3.03 -> 2.78 s, at 3x the disk (uncompressed, 190 MB).
+
+**Warm boot [measured, standard 33 jobs, cache from an earlier boot of the same build].** Home screen at 131 s
+(cold, empty cache: 178 s; before this work ~6.5 min). Of the 29 processes' 462 s CPU, executing guest code is 424 s
+and loading cached code 43 s: every one of 149,268 batches came from the cache. objc_msgSend in a loop runs 16x
+slower than native (110 vs 7 ns for three sends); every branch out of a batch, call return and `br` probes the pc
+hash table, which is the next thing to make cheaper.
 
 **Compile cost [measured, Apple M3 Max, 2026-12-01].** Compiling is what makes a64sim slow, not running the code: a
 cold SpringBoard boot spent 215 s of its 253 s CPU in Cranelift (76,095 batches). On the same 78,744 blocks of real
