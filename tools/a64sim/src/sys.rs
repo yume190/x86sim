@@ -324,6 +324,13 @@ fn h_pathcall(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
             "chmod" => libc::chmod(cpath(c, 0).as_ptr(), a1 as libc::mode_t) as i64,
             "fchmod" => libc::fchmod(hfd(c, 0), a1 as libc::mode_t) as i64,
             "fchmodat" => libc::fchmodat(hdirfd(c, 0), cpath(c, 1).as_ptr(), a2 as libc::mode_t, a3 as i32) as i64,
+            "fchflags" => libc::fchflags(hfd(c, 0), a1 as u32) as i64,
+            "chflags" => libc::chflags(cpath(c, 0).as_ptr(), a1 as u32) as i64,
+            // copy-on-write clones (libcopyfile's first choice for a copy): the host filesystem answers, ENOTSUP
+            // included, which makes libcopyfile fall back to copying
+            "clonefile" => clonefile(cpath(c, 0).as_ptr(), cpath(c, 1).as_ptr(), a2 as u32) as i64,
+            "clonefileat" => clonefileat(hdirfd(c, 0), cpath(c, 1).as_ptr(), hdirfd(c, 2), cpath(c, 3).as_ptr(), x(c, 4) as u32) as i64,
+            "fclonefileat" => fclonefileat(hfd(c, 0), hdirfd(c, 1), cpath(c, 2).as_ptr(), a3 as u32) as i64,
             // ownership stays the host user's
             "chown" | "lchown" | "fchown" | "fchownat" => 0,
             "truncate" => libc::truncate(cpath(c, 0).as_ptr(), a1 as libc::off_t) as i64,
@@ -514,6 +521,63 @@ fn h_fstatat(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
     let d = hdirfd(c, 0);
     let r = unsafe { libc::fstatat(d, cs.as_ptr(), p(c, x(c, 2)) as *mut libc::stat, x(c, 3) as i32) };
     host_ret(c, r as i64);
+    Ok(())
+}
+/// libcopyfile's statx_np family needs both stat and the variable-length file security buffer.
+/// Returning success without either leaves its source type and ACL contents uninitialized.
+fn h_stat_extended(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
+    unsafe extern "C" {
+        fn __stat64_extended(path: *const libc::c_char, st: *mut libc::stat, security: *mut libc::c_void, size: *mut usize) -> i32;
+        fn __lstat64_extended(path: *const libc::c_char, st: *mut libc::stat, security: *mut libc::c_void, size: *mut usize) -> i32;
+        fn __fstat64_extended(fd: i32, st: *mut libc::stat, security: *mut libc::c_void, size: *mut usize) -> i32;
+    }
+    let name = c.data().sys.thunks[i as usize].name.trim_start_matches('_');
+    let st = p(c, x(c, 1)).cast();
+    let security = p(c, x(c, 2)).cast();
+    let size = p(c, x(c, 3)).cast();
+    let r = unsafe { match name {
+        "fstat64_extended" => __fstat64_extended(hfd(c, 0), st, security, size),
+        "lstat64_extended" => __lstat64_extended(stat_path(c, x(c, 0)).as_ptr(), st, security, size),
+        "stat64_extended" => __stat64_extended(stat_path(c, x(c, 0)).as_ptr(), st, security, size),
+        _ => unreachable!("{name}"),
+    } };
+    host_ret(c, r as i64);
+    Ok(())
+}
+unsafe extern "C" {
+    fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> i32;
+    fn clonefileat(src_dirfd: i32, src: *const libc::c_char, dst_dirfd: i32, dst: *const libc::c_char, flags: u32) -> i32;
+    fn fclonefileat(src_fd: i32, dst_dirfd: i32, dst: *const libc::c_char, flags: u32) -> i32;
+}
+/// chmodx_np / fchmodx_np: (path | fd, uid, gid, mode, filesec). uid/gid -1 leave ownership alone; the filesec
+/// holds no pointers, so it is passed on as is, apart from the kernel's own markers (KAUTH_FILESEC_NONE 0 and
+/// KAUTH_FILESEC_REMOVE 1), which are not addresses.
+fn h_chmod_extended(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
+    unsafe extern "C" {
+        fn __chmod_extended(path: *const libc::c_char, uid: u32, gid: u32, mode: u32, security: *mut libc::c_void) -> i32;
+        fn __fchmod_extended(fd: i32, uid: u32, gid: u32, mode: u32, security: *mut libc::c_void) -> i32;
+    }
+    let name = c.data().sys.thunks[i as usize].name.trim_start_matches('_');
+    let (uid, gid, mode) = (x(c, 1) as u32, x(c, 2) as u32, x(c, 3) as u32);
+    let sec = x(c, 4);
+    let security = if sec <= 1 { sec as *mut libc::c_void } else { p(c, sec).cast() };
+    let r = unsafe { match name {
+        "fchmod_extended" => __fchmod_extended(hfd(c, 0), uid, gid, mode, security),
+        "chmod_extended" => __chmod_extended(cpath(c, 0).as_ptr(), uid, gid, mode, security),
+        _ => unreachable!("{name}"),
+    } };
+    host_ret(c, r as i64);
+    Ok(())
+}
+/// ffsctl(fd, request, data, options): the layout of `data` (and any pointers in it) depends on the request, so it
+/// cannot be handed to the host kernel. A filesystem that does not know a request answers ENOTTY, which
+/// libcopyfile treats as "feature unavailable"; reporting success would claim an effect that never happened.
+fn h_ffsctl(c: &mut Caller<'_, Host>, i: u32) -> Result<()> {
+    let name = c.data().sys.thunks[i as usize].name.clone();
+    if c.data_mut().sys.missing_logged.insert(name.clone()) {
+        eprintln!("a64sim: {name}: request {:#x} not forwarded (fails ENOTTY; lr {:#x})", x(c, 1), x(c, 30));
+    }
+    fail(c, libc::ENOTTY);
     Ok(())
 }
 fn h_lseek(c: &mut Caller<'_, Host>, _: u32) -> Result<()> {
@@ -2266,6 +2330,9 @@ pub fn handler(export: &str) -> Handler {
         "stat" | "stat64" => h_stat,
         "lstat" | "lstat64" => h_lstat,
         "fstat" | "fstat64" => h_fstat,
+        "stat64_extended" | "lstat64_extended" | "fstat64_extended" => h_stat_extended,
+        "chmod_extended" | "fchmod_extended" => h_chmod_extended,
+        "ffsctl" | "fsctl" => h_ffsctl,
         "fstatat" | "fstatat64" => h_fstatat,
         "lseek" => h_lseek,
         "fcntl" => h_fcntl,
@@ -2277,7 +2344,8 @@ pub fn handler(export: &str) -> Handler {
         | "ftruncate" | "fsync" | "fdatasync" | "flock" | "utimes" | "futimes" | "chdir" | "fchdir" | "umask" | "statfs"
         | "statfs64" | "fstatfs" | "fstatfs64" | "getdirentries64" | "socket" | "connect" | "bind" | "listen" | "sendto"
         | "recvfrom" | "setsockopt" | "getsockopt" | "shutdown" | "pipe" | "socketpair" | "renamex_np" | "getxattr"
-        | "fgetxattr" | "setxattr" | "fsetxattr" | "removexattr" | "fremovexattr" | "listxattr" | "flistxattr" => h_pathcall,
+        | "fgetxattr" | "setxattr" | "fsetxattr" | "removexattr" | "fremovexattr" | "listxattr" | "flistxattr" | "fchflags" | "chflags"
+        | "clonefile" | "clonefileat" | "fclonefileat" => h_pathcall,
         "guarded_open_np" | "guarded_open_dprotected_np" => h_guarded_open,
         "guarded_close_np" => h_guarded_close,
         "guarded_write_np" | "guarded_pwrite_np" => h_guarded_write,

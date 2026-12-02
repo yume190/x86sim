@@ -36,6 +36,7 @@
 #   blockloops byte scans and block-budget preemption between threads (the translator's loop / fusion paths)
 #   filemodes modes of created files (guarded_open's variadic mode: SQLite's protected databases came out 000)
 #   selectfds select on guest fds whose host fds are above FD_SETSIZE (warm boots: SpringBoard spun on CFReadStream)
+#   copyfileapp recursive copyfile of an app directory (installd's staging): extended stat, modes, xattrs, symlinks
 #   sqlitemodes SQLite WAL database files (db / -wal / -shm modes) and a second reader
 #   callbackwait callbacks run from hosted functions (once, TSD destructors) can block until another thread posts
 #   vmregions VM region boundaries, protections, tags, holes and stack/guard queries
@@ -64,7 +65,7 @@ native=0
 mkdir -p "$OUT/device"
 # simfb loads x86Sim's arm64 SimFramebuffer.framework (bash build/mac-build-arm64-shims.sh simfb); skipped without it
 FW=$(cd "$HERE/../../.." && pwd)/host/simfb/arm64/SimFramebuffer.framework/SimFramebuffer
-tests="hello neonfp threads mach spawn portsreg io launchops cgdraw vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry blockloops filemodes sqlitemodes callbackwait vmregions fp16ops hidevents selectfds"
+tests="hello neonfp threads mach spawn portsreg io launchops cgdraw vmremap persona procplatform csops procpath fcntlops pathconfops iokitops portchurn workchurn kqdefer dispatchsync fileatomic tls ooldata cputime workhandoff wlstale signalwait wlwaiters mementry blockloops filemodes sqlitemodes callbackwait vmregions fp16ops hidevents selectfds copyfileapp"
 [ -f "$FW" ] && tests="$tests simfb" || echo "skip simfb (no $FW)"
 for t in $tests; do
     args=""; [ "$t" = hello ] && args="a b"

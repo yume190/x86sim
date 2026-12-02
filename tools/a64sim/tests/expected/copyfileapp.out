@@ -1,0 +1,4 @@
+extended stat: regular=1 directory=1 symlink=1 missing=-1 errno=2
+recursive copy: result=0 errno=0
+copied app: executable=1 plist=1 resource=1 symlink=1 mode=1 xattr=1 timestamp=1
+source intact=1
