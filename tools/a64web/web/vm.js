@@ -43,7 +43,7 @@ export class Vm {
     this.unsupported = new Map(); // pc -> IR opcode
     this.depth = 0;
     this.stackTop = 0;
-    this.stats = { batches: 0, blocks: 0, guestInsns: 0, wasmBytes: 0, translateMs: 0, compileMs: 0, entries: 0, svcs: 0 };
+    this.stats = { batches: 0, blocks: 0, guestInsns: 0, wasmBytes: 0, translateMs: 0, compileMs: 0, compileOnlyMs: 0, instantiateMs: 0, entries: 0, svcs: 0 };
     const helpers = translator.helperImports(memory);
     this.imports = {
       env: { memory, table: this.table },
@@ -112,6 +112,7 @@ export class Vm {
     } catch (e) {
       throw new Error(`compiling the batch at ${hex(pc)}: ${e.message}`);
     }
+    const compiled = performance.now();
     this.table.grow(n);
     // the batch's blocks go to the new elements: env.table_base (the module itself has no table position)
     const tableBase = new WebAssembly.Global({ value: 'i32', mutable: false }, base);
@@ -131,6 +132,8 @@ export class Vm {
     s.wasmBytes += t.wasm.length;
     s.translateMs += t1 - t0;
     s.compileMs += t2 - t1;
+    s.compileOnlyMs += compiled - t1;
+    s.instantiateMs += t2 - compiled;
     if (this.trace) this.log(`a64sim: batch at ${hex(pc)}: ${n} blocks, ${t.wasm.length} bytes`);
     return this.known.get(pc);
   }

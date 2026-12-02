@@ -1,0 +1,39 @@
+2026-12-02，Apple M3 Max / 36 GiB，Chrome 148.0.7778.96 / V8 14.8.178.14，a64sim / wasmtime 51。
+短程式單位 ms：native / wasmtime 為程序 wall time；Chrome 扣除實測 dyld cache fetch+copy。CPU 單位 ns/iteration：native 與 wasmtime 取末四窗中位數；Chrome first 為首窗，steady 為末四窗中位數；括號為 native 倍數。
+短程式的 Chrome steady 欄是第二次啟動新 guest Worker，仍須翻譯；不能視為整個程式已預先編譯的純執行時間。
+| 程式 / 單位 | Native | Wasmtime cold | Wasmtime warm | Chrome first | Chrome steady / 第2次啟動 |
+|---|---:|---:|---:|---:|---:|
+| cgdraw / ms | 276.20 | 11658.23 (42.21x) | 829.79 (3.00x) | 6189.42 (22.41x) | 5995.38 (21.71x) |
+| neonfp / ms | 108.62 | 9983.59 (91.91x) | 234.30 (2.16x) | 1042.99 (9.60x) | 999.97 (9.21x) |
+| threads / ms | 163.66 | 2205.89 (13.48x) | 363.49 (2.22x) | 1094.92 (6.69x) | 1084.41 (6.63x) |
+| objc / ns | 1.352 | 18.619 (13.77x) | 19.605 (14.50x) | 18.105 (13.39x) | 17.843 (13.20x) |
+| memcall / ns | 2.915 | 8.434 (2.89x) | 8.445 (2.90x) | 8.121 (2.79x) | 7.981 (2.74x) |
+Cold：A64SIM_CACHE=0 A64SIM_INTERP=0；warm：A64SIM_INTERP=0、獨立 A64SIM_CACHE_DIR 的第二次執行，包含 a64sim 自身的 translation/module/dyld cache。
+CPU 每程式12個等量窗；native objc 223630264 iter/窗，共3.642 s CPU工作；memcall 102739726 iter/窗，共3.560 s；wasmtime / Chrome 各使用1/10工作量，皆按實際迭代數正規化。
+本次熱碼速度上限：Chrome 為 native 的約7.6%（objc）與36.5%（memcall），比 wasmtime warm 快約9.0%與5.5%；不能外推為所有 UIKit / CoreGraphics 工作的固定倍數。短程式仍比 wasmtime warm 慢2.98–7.23x。
+Chrome 首次程序分段，單位 ms；「其餘」包含 JS host、dyld、排程、memory 初始化、metadata、lazy compilation。
+| 程式 | cache fetch+copy | a64translate 翻譯 | WebAssembly.Module | instantiate+table setup | 其餘 wall |
+|---|---:|---:|---:|---:|---:|
+| cgdraw | 4452.66 | 1584.68 | 451.59 | 258.67 | 3699.39 |
+| neonfp | 3665.89 | 369.66 | 79.68 | 78.11 | 492.73 |
+| threads | 3685.34 | 342.12 | 148.63 | 21.58 | 565.35 |
+| objc | 4437.14 | 303.77 | 80.53 | 54.83 | 5158.50 |
+| memcall | 3702.10 | 287.15 | 74.55 | 21.37 | 1326.20 |
+上列為 API wall time；V8 預設 lazy compilation，首次呼叫中的編譯會落在「其餘」，不可將它稱為純 wasm 執行。CPU steady windows 避開這項混淆；完整 setup/load/ready/main 數據保留於 JSONL。
+另從 process-ready snapshot 扣除 main 期間的翻譯、compile、file read，首次 main+exit residual：cgdraw 1118.29 / neonfp 217.11 / threads 245.28 / objc 4806.47 / memcall 986.62 ms；仍包含 host calls 與首次 lazy compile。
+Flags 實測（objc / memcall steady ns；每種新 Chromium）：default 17.843 / 7.981；--no-liftoff 17.455 / 8.080；--wasm-tiering-budget=10000 17.943 / 7.943；--liftoff-only 42.082 / 18.447；--no-wasm-memory64-trap-handling 18.200 / 8.145。
+--no-liftoff 對熱碼沒有實質整體改善，扣 cache 啟動由5615.54 / 1723.39 ms升至7490.31 / 3064.88 ms；低 tiering budget 亦未改善長窗穩態。Liftoff-only 則慢約2.36 / 2.31x，證明 tier-up 對熱碼很重要。
+實際 Chromium --js-flags=--help：liftoff、wasm-tier-up、wasm-dynamic-tiering、wasm-lazy-compilation、wasm-memory64-trap-handling 預設開；wasm-tiering-budget=13000000。memory64 已是 shipping feature，無須 experimental flag。
+另用24個10000-iteration短窗觀察 tier-up：default objc 前8窗 ns/iter = 135,43.5,36,22.5,18,18.4,18.6,17.9；memcall = 38.9,16.5,15.5,14.9,12.5,13.6,8.5,9.9。
+低 budget 的前8窗：objc = 126.5,20.5,21.6,21.1,18,19,19.5,20.5；memcall = 38,9.5,10,9.5,9,8.5,9,8.5。[INFERENCE] 首窗同時含按需翻譯/lazy compile，後續下降與 Liftoff-only 對照才支持 tier-up 歸因。
+V8 memory64 同時使用 guard region 與顯式檢查：ARM64 預設保留 kMaxMemory64Size + 一頁；Liftoff 的 set_trap_on_oob_mem64 仍產生 Cmp(index,max_index) / B(unsigned>=trap)，不是 memory32 那種完全省略動態地址範圍檢查。
+對照實際 V8 版本的 backing-store.cc：https://github.com/v8/v8/blob/14.8.178.14/src/objects/backing-store.cc#L73
+對照實際 V8 版本的 ARM64 Liftoff：https://github.com/v8/v8/blob/14.8.178.14/src/wasm/baseline/arm64/liftoff-assembler-arm64-inl.h#L4331
+[INFERENCE] 熱碼的差距來自翻譯後控制流、guest state load/store、indirect dispatch、memory64 checks 與引擎最佳化品質；此次未用機器碼/profiler逐項歸因。cgdraw 等短程式大量新 block、JS host/loader 工作、翻譯與 lazy compile 讓 warm wasmtime 佔優。
+重現（repo root）：export RR="$PWD/runtimes/ios-27.2-24B8117-arm64/RuntimeRoot"
+export PLAYWRIGHT_MODULE=/Users/yume/git/yume/YumeDeps/x86sim/a64web-test/node_modules/playwright/index.mjs
+export CHROMIUM="$HOME/Library/Caches/ms-playwright/chromium-1223/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+WEB_SNAPSHOT=/tmp/a64web-speed-20261202/web PORT=8786 sh tools/a64web/bench/run.sh  # fresh OUT，native → wasmtime → Chrome → flags → tier-up；新版本可省略 WEB_SNAPSHOT
+全數值與逐窗輸出：/tmp/a64web-speed-results-full.txt；原始資料：/tmp/a64web-speed-engines-final.jsonl、/tmp/a64web-speed-chrome-final.jsonl、/tmp/a64web-speed-chrome--*.jsonl、/tmp/a64web-speed-tierup-*.jsonl；SHA256：/tmp/a64web-speed-manifest.txt。
+驗證：3個原測試各引擎 stdout 相同；2個CPU probe 的所有12窗 checksum 在 wasmtime / Chrome / 4種flag 完全一致，皆exit 0。CPU排除其他 worker build/bench 的並行干擾；未提供跨多次採樣信賴區間。
+清理：server PID 64962、65072 已按 PID 終止；各 Chromium 用 browser.close() 並按記錄 PID 補 SIGTERM（若仍存活）；pid 記錄於各 JSONL 的 browserPids / cleanup。

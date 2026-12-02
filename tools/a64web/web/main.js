@@ -104,6 +104,8 @@ async function run(request) {
     stats.fsReadMs = fs.readMs;
     stats.fsReadBytes = fs.readBytes;
     stats.fsRequests = fs.requests;
+    stats.dyldCacheReadMs = fs.dyldCacheReadMs;
+    stats.dyldCacheReadBytes = fs.dyldCacheReadBytes;
     if (vm) Object.assign(stats, vm.stats, { unsupportedBlocks: vm.unsupported.size });
     if (vm?.sys) stats.threadSwitches = vm.sys.th.switches;
     if (vm?.sys) stats.frames = vm.sys.frames;

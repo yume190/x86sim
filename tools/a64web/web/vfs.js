@@ -50,6 +50,8 @@ export class ServerFs {
     this.requests = 0;
     this.readMs = 0; // file contents fetched (the dyld cache mapped into guest memory is most of it)
     this.readBytes = 0;
+    this.dyldCacheReadMs = 0;
+    this.dyldCacheReadBytes = 0;
   }
 
   xhr(method, url, range, binary) {
@@ -121,7 +123,12 @@ export class ServerFs {
       done += got.length;
       if (got.length < n) break; // end of file
     }
-    this.readMs += performance.now() - t0;
+    const elapsed = performance.now() - t0;
+    this.readMs += elapsed;
+    if (path.includes('/com.apple.dyld/dyld_sim_shared_cache_')) {
+      this.dyldCacheReadMs += elapsed;
+      this.dyldCacheReadBytes += done;
+    }
     this.readBytes += done;
     return dst ? done : out.subarray(0, done);
   }
