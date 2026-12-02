@@ -590,6 +590,66 @@ after Home:
 | tap Settings -> first change / content drawn | 13.9 / 26.2 s | 15.7 / 28.7 s |
 | Home -> back on the home screen | 8.4 s | 7.9 s |
 
+**Single-app service probes [2026-12-02].** `tools/a64sim/demo/singleapp/` contains a normal scene-lifecycle app:
+UIKit's label/button counter by default, or a SwiftUI `@main App` / `WindowGroup` counter built with
+`SINGLEAPP_LIFECYCLE=swiftui` (bundle ID `com.x86sim.singleapp.swiftui`). The UIKit build also supports a
+`UIHostingController` comparison with `--mode swiftui` / `SINGLEAPP_MODE=swiftui`.
+Neither lifecycle creates a private scene host or synthesizes button actions.
+Both expose `singleapp.counter` and `singleapp.increment` accessibility identifiers. Stderr records monotonic
+`uptime_ns` values for main, launch, scene connection/activation, view appearance and actual counter actions.
+
+The build script defaults to `build/linux-swiftc.sh`; `SWIFTC` and `SDK_IOS` may select a comparison toolchain.
+The local release comparison builds used Xcode's Swift compiler and iOS 27.2 SDK, `-O`, and ld64.lld; no Linux
+execution environment or repository SDKs were available for this probe. On Apple's iOS 27.2 simulator (24B8117),
+UIKit and the SwiftUI App lifecycle both displayed their counters. Main-to-`viewDidAppear` was 98.490 ms and
+197.795 ms respectively (one run each; lifecycle timestamps, not framebuffer/scan-out measurements).
+
+A direct wasmtime launch with no services reaches main, then UIKit aborts because backboardd is unavailable.
+With notifyd, both cfprefsd labels, mobilegestalt, configd_sim, backboardd and the app as a launchd job (plus the
+bootstrap's host-configd), UIKit reaches `didFinishLaunching`, but no scene connects within the 120-second probe.
+This distinguishes loading UIKit and entering its delegate from creating a visible foreground scene. The runtime's
+SpringBoard job hosts `com.apple.frontboard.systemappservices`; backboardd hosts rendering and HID services.
+Removing the Home-screen interaction does not itself replace those service responsibilities.
+
+`singleapp/run.py` drives the existing install/FrontBoard helper against an explicit candidate subset of Apple
+services. It reports installation and launch errors and does not treat a helper reply or `viewDidAppear` as proof
+of a presented frame. The initial 16-label subset plus helper and automatic host-configd timed out during installation:
+helper ready at 12.705 s, installation returned no answer after its 120-second wait. A separate list-applications
+probe without UI services also did not complete in 100 seconds. Bounded parked-thread stacks show lsd's store
+worker synchronously waiting on a container XPC query; the other lsd workers wait on its workloop. This does not
+establish a workloop deadlock. These failed startups are not app rendering benchmarks or a validated minimum
+service set. `A64SIM_WAITGRAPH_STACKS=lsd,containermanagerd,notifyd` with `A64SIM_WAITGRAPH=20` records up to eight
+guest return addresses per live thread plus related workloop owners/servicers, only when selected processes park.
+Artifacts: `tools/a64sim/target/singleapp-probes/`.
+
+**Single app on wasmtime, UIKit and SwiftUI [measured, 2026-12-02, macOS arm64].** With the 16-label service set
+(notifyd, both cfprefsd, configd_sim, runningboardd, lsd, both containermanagerd, mobilegestalt.xpc, backboardd,
+SpringBoard, fontservicesd, systemstatusd, installd, installcoordinationd, sleepd) plus the openurl helper, both
+fixtures install through Apple's installer, launch through FrontBoard (SpringBoard runs but nobody opens Home) and
+draw their counter through the normal scene lifecycle; a tap on `Increment` (a64view `A64VIEW_TEST_INPUT`, no OS input)
+changes `Count: 0` to `Count: 1`, shown in the SFBR frame ring and logged by the app (`counter value=1 source=button`).
+This is approach 2; no custom scene host was written. Whether a smaller set suffices was not tested.
+
+| main -> view appeared | Apple simulator | wasmtime | tap -> new frame |
+|---|---|---|---|
+| UIKit (scene delegate) | 98 ms | 1.96 s | 909 ms |
+| SwiftUI `@main App` | 198 ms | 2.72 s | 1058 ms |
+
+Single runs; app-side `uptime_ns` stamps and the viewer's `input-to-frame`, not scan-out. About 14-20x native.
+Not included: dyld and services. Fixed startup costs on every boot: LaunchServices store ready 137-180 s after
+runner start (cause not found: a 120 s wait plus initialization, no deadlock proven), then the first FrontBoard open
+replies after ~30 s, which exceeds the helper's reply wait (run.py then waits for the app's own output).
+Reinstalling an installed bundle gave no installd answer in 120 s, so run.py launches an installed app as it is
+(`--reinstall` overrides). Host calls this needed that were stubs returning 0: `__stat64_extended` family (libcopyfile
+read uninitialized stat), `clonefile*` (installd's staging copy was empty: "Info.plist missing"), `chmod_extended`,
+`fchflags`; `ffsctl`/`fsctl` now fail ENOTTY instead of succeeding. Test: `copyfileapp` (native = a64sim).
+`A64SIM_WAITGRAPH_STACKS` shows the parked stacks of selected processes. FrontBoard exposes
+`FBScene updateSettings:withTransitionContext:` (`userInterfaceStyle`, `interfaceOrientation` settable, round trip
+checked) for a future host to switch dark mode / orientation; no live change was run. Language needs an app restart.
+Approach 3 research: `tools/a64sim/target/singleapp-probes/scenehost/scenehost-report.txt` (API existence proved, a
+scene for an external process not built). Run: `python3 tools/a64sim/demo/singleapp/run.py <App.app> --root $RR
+--device <fresh dir> [--viewer]`; build: `tools/a64sim/demo/singleapp/build.sh` (`SINGLEAPP_LIFECYCLE=swiftui`).
+
 Build and run (macOS arm64). The runtime is the one `runtime-fetch.py` downloads, as in x86Sim (no Mac, no Apple
 ID; needs `ipsw` and 7-Zip). The suite passes on it (42/42, iOS 27.2 24B8117); with 26 checks it passed the same on
 the runtime Xcode installs:

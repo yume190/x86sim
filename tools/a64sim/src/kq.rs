@@ -215,6 +215,30 @@ impl Kqueues {
     }
 }
 
+/// Opt-in parked-thread diagnostics: report only workloops this thread owns, services or waits on.
+pub(crate) fn describe_thread_workloops(h: &Host, thread: usize) -> String {
+    let t = &h.sys.th.list[thread];
+    let mut text = String::new();
+    for wl in &h.sys.kq.workloops {
+        if wl.owner != t.port & !3 && wl.servicer != Some(thread)
+            && !matches!(t.status, Status::Blocked(Wait::WorkloopSync(id, _), _) if id == wl.id) {
+            continue;
+        }
+        let owner = h.sys.th.list.iter().position(|t| wl.owner != 0 && t.port & !3 == wl.owner);
+        let owner_status = owner.map(|i| h.sys.th.list[i].status);
+        let servicer_status = wl.servicer.map(|i| h.sys.th.list[i].status);
+        text += &format!("; workloop={:#x} owner_port={:#x} owner_thread={owner:?} owner_status={owner_status:?} servicer={:?} servicer_status={servicer_status:?} sync_notes=[",
+            wl.id, wl.owner, wl.servicer);
+        let notes = h.sys.kq.notes.iter().filter(|n| n.kq == wl.id && n.ev.filter == EVFILT_WORKLOOP);
+        for n in notes.take(8) {
+            text += &format!(" ident={:#x}/fflags={:#x}/enabled={}/active={}/inflight={}/state_addr={:#x};",
+                n.ev.ident, n.ev.fflags, n.enabled, n.active, n.inflight, n.ev.ext[1]);
+        }
+        text.push(']');
+    }
+    text
+}
+
 fn same(n: &Knote, kq: i64, k: &Kev) -> bool {
     n.kq == kq && n.ev.ident == k.ident && n.ev.filter == k.filter
         && (n.ev.flags & EV_UDATA_SPECIFIC == 0 && k.flags & EV_UDATA_SPECIFIC == 0 || n.ev.udata == k.udata)

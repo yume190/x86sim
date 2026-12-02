@@ -27,6 +27,13 @@ const STACK_SIZE: u64 = 1 << 20;
 static WQ_REUSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
     !std::env::var("A64SIM_WQ_REUSE").is_ok_and(|value| value == "0"));
 
+/// A64SIM_WAITGRAPH_STACKS=<executable substring,...>: bounded guest stacks only when a selected process parks.
+static WAITGRAPH_STACKS: std::sync::LazyLock<Option<Vec<String>>> = std::sync::LazyLock::new(|| {
+    let names: Vec<_> = std::env::var("A64SIM_WAITGRAPH_STACKS").ok()?.split(',')
+        .filter(|name| !name.is_empty()).map(str::to_owned).collect();
+    (!names.is_empty()).then_some(names)
+});
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Wait {
     Mutex(u64),
@@ -129,6 +136,8 @@ pub struct Threads {
     lock_waiters: HashMap<Wait, usize>,
     /// when the wait graph last got this process's thread snapshot (A64SIM_WAITGRAPH)
     snapshot_at: Option<Instant>,
+    /// Parked stack dumps run at most once per wait-graph reporting interval.
+    stack_snapshot_at: Option<Instant>,
 }
 
 impl Threads {
@@ -200,6 +209,7 @@ fn publish_threads(h: &mut Host, sleeping: bool) {
     if crate::kernel::WAITGRAPH.is_none() { return; }
     let now = Instant::now();
     let every = std::time::Duration::from_millis(if sleeping { 100 } else { 1000 });
+    if sleeping { publish_parked_stacks(h, now); }
     if h.sys.th.snapshot_at.is_some_and(|at| now.duration_since(at) < every) { return; }
     h.sys.th.snapshot_at = Some(now);
     let live = h.mem.bytes(STATE, STATE_SIZE).to_vec();
@@ -211,6 +221,34 @@ fn publish_threads(h: &mut Host, sleeping: bool) {
             t.callbacks.len(), t.worker, reg(K_PC), reg(30 * 8), reg(K_SP), if i == th.cur { " (current)" } else { "" }))
     }).collect();
     crate::kernel::note_threads(h.sys.task, threads);
+}
+
+fn publish_parked_stacks(h: &mut Host, now: Instant) {
+    let Some(selected) = WAITGRAPH_STACKS.as_ref() else { return };
+    let every = Duration::from_secs(crate::kernel::WAITGRAPH.unwrap_or(1).max(1));
+    if h.sys.th.stack_snapshot_at.is_some_and(|at| now.duration_since(at) < every) { return; }
+    let matches = crate::kernel::procs(|ps| ps.get(&h.sys.task)
+        .is_some_and(|p| selected.iter().any(|name| p.path.contains(name))));
+    if !matches { return; }
+    h.sys.th.stack_snapshot_at = Some(now);
+    for (i, t) in h.sys.th.list.iter().enumerate().filter(|(_, t)| t.status != Status::Done) {
+        let reg = |off: u64| if i == h.sys.th.cur { h.mem.r64(STATE + off) }
+            else { u64::from_le_bytes(t.state[off as usize..off as usize + 8].try_into().unwrap()) };
+        let mut frames = format!("{:#x}", reg(30 * 8) & 0x00ff_ffff_ffff_ffff);
+        let mut fp = reg(29 * 8) & 0x00ff_ffff_ffff_ffff;
+        for _ in 0..7 {
+            if fp & 15 != 0 || !(crate::mem::WINDOW_LO..crate::mem::WINDOW_HI - 16).contains(&fp) { break; }
+            let Some((start, region)) = h.sys.arena.regions.query(fp) else { break };
+            if fp < start || fp + 16 > region.end || region.protection & 1 == 0 { break; }
+            let (next, lr) = (h.mem.r64(fp) & 0x00ff_ffff_ffff_ffff, h.mem.r64(fp + 8) & 0x00ff_ffff_ffff_ffff);
+            if lr == 0 { break; }
+            frames += &format!(" {lr:#x}");
+            if next <= fp { break; }
+            fp = next;
+        }
+        eprintln!("a64sim: parked pid {} thread {i}: {:?} pc={:#x} sp={:#x} frames=[{frames}]{}",
+            h.sys.task, t.status, reg(K_PC), reg(K_SP), crate::kq::describe_thread_workloops(h, i));
+    }
 }
 
 // ---- switching -----------------------------------------------------------------------------------------------------
