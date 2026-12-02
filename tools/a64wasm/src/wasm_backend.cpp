@@ -59,6 +59,7 @@ struct Funcs {
              sdiv64 = 0, bswap32 = 0, bswap64 = 0, miss = 0, run = 0, start = 0;
     uint32_t t_void = 0;
     uint32_t cntpct = ~0u;  // dynamic mode: host clock (CNTVCT_EL0)
+    uint32_t pagein = ~0u;  // browser lazy cache: synchronously make [address, address + size) resident
     uint32_t vop = ~0u;     // dynamic mode: a64.vop(op, a, b) -> v128 (AES rounds; a64wasm_dyn.h)
     uint32_t crc32 = ~0u;   // dynamic mode: a64.crc32(op, crc, value) -> i32
     uint32_t fph = ~0u;     // dynamic mode: a64.fp(op, a, b, c) -> i64 (ARM soft-float; a64wasm_dyn.h)
@@ -212,7 +213,7 @@ struct Emitter {
                 if (a.size >= size && same_addr(a.value, addr)) return;
         }
         if (L.m64) {  // identity: only the window check
-            if (!opt.checked_memory) return;
+            if (!opt.checked_memory && !opt.lazy_cache) return;
             const uint32_t t = local(I64);
             c.tee(t);
             c.i64c(int64_t(abi::dyn::kWindowLo));
@@ -235,6 +236,17 @@ struct Emitter {
                 c.unreachable();
             }
             c.end();
+            if (opt.lazy_cache) {
+                // One absent byte per guest 16 KiB page, in host-only memory below the guest window. Check both
+                // ends: an unaligned SIMD access can straddle a page. Stores must fault in the original bytes too.
+                constexpr uint32_t bitmap = 0x05000000;
+                c.get(t); c.i64c(14); c.op(op::i64_shr_u); c.mem(op::i32_load8_u, 0, bitmap);
+                c.get(t); c.i64c(size - 1); c.op(op::i64_add);
+                c.i64c(14); c.op(op::i64_shr_u); c.mem(op::i32_load8_u, 0, bitmap);
+                c.op(op::i32_or); c.if_();
+                c.get(t); c.i32c(size); c.call(F.pagein);
+                c.end();
+            }
             c.get(t);
             if (reusable) checked_addrs.push_back({addr, size});
             return;
@@ -2080,6 +2092,7 @@ DynModule emit_dyn_module(const std::vector<std::pair<uint64_t, IR::Block *>> &b
     F.fph = mod.import_func("a64", "fp", {{I32, I64, I64, I64}, {I64}});
     F.fpv = mod.import_func("a64", "fpv", {{I32, V128, V128, V128}, {V128}});
     F.vint = mod.import_func("a64", "vint", {{I32, V128, V128}, {V128}});
+    if (opt.lazy_cache) F.pagein = mod.import_func("a64", "pagein", {{I64, I32}, {}});
     // umulh .. bswap64 live once in the runtime module (emit_dyn_runtime), avoiding their compilation per batch.
     for (const auto &h : dyn_runtime_helpers(mod, F)) *h.idx = mod.import_func("rt", h.name, mod.types[h.type]);
     DynModule out;

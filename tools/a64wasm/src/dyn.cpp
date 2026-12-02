@@ -93,6 +93,7 @@ extern "C" a64wasm_batch *a64wasm_translate(void *ctx, a64wasm_read32_fn read32,
             owned.push_back(std::move(leaf));
         }
         BackendOptions opt;
+        opt.lazy_cache = (checked & 2) != 0;
         opt.checked_memory = checked != 0;
         out->m = emit_dyn_module(blocks, opt, entry_blocks);
     } catch (const std::exception &e) {

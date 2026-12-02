@@ -538,7 +538,7 @@ function h_mmap(c) {
     const ent = c.fds.get(fd);
     if (!ent) { ok = false; err = EBADF; }
     else {
-      ok = mem.mapFile(a, len, off, (o, n, dst) => c.readFile(ent, o, n, dst));
+      ok = mem.mapFile(a, len, off, (o, n, dst) => c.readFile(ent, o, n, dst), { path: ent.path, size: ent.st.size });
       if (ok && (flags & 1) && ent.node) c.sharedMaps.push({ addr: a, len, offset: off, node: ent.node });
     }
   }
@@ -594,7 +594,9 @@ function h_vm_deallocate(c) {
 }
 /** vm_copy(task, src, size, dst) */
 function h_vm_copy(c) {
-  c.mem.u8.copyWithin(lin(c.x(3)), lin(c.x(1)), lin(c.x(1)) + c.xn(2));
+  const src = lin(c.x(1)), dst = lin(c.x(3)), n = c.xn(2);
+  c.mem.ensure(src, n); c.mem.ensure(dst, n);
+  c.mem.u8.copyWithin(dst, src, src + n);
   c.ret(0);
 }
 
@@ -679,29 +681,32 @@ const h_qos_default = (c) => c.ret(0x15); // QOS_CLASS_DEFAULT
 
 function h_memmove(c) {
   const d = c.xn(0), s = c.xn(1), n = c.xn(2);
+  c.mem.ensure(s, n); c.mem.ensure(d, n);
   c.mem.u8.copyWithin(d, s, s + n);
   c.ret(c.x(0));
 }
 function h_memset(c) {
   const d = c.xn(0);
-  c.mem.u8.fill(c.xi(1) & 0xff, d, d + c.xn(2));
+  c.mem.bytes(d, c.xn(2)).fill(c.xi(1) & 0xff);
   c.ret(c.x(0));
 }
 function h_bzero(c) {
   const d = c.xn(0);
-  c.mem.u8.fill(0, d, d + c.xn(1));
+  c.mem.bytes(d, c.xn(1)).fill(0);
 }
 /** memset_pattern{4,8,16}(dst, pattern, len) */
 function h_memset_pattern(c, i) {
   const name = c.thunks[i].name;
   const w = name.endsWith('4') ? 4 : name.endsWith('8') ? 8 : 16;
   const d = c.xn(0), s = c.xn(1), n = c.xn(2);
+  c.mem.ensure(s, w); c.mem.ensure(d, n);
   const u8 = c.mem.u8;
   const pat = u8.slice(s, s + w);
   for (let k = 0; k < n; k++) u8[d + k] = pat[k % w];
 }
 function h_memcmp(c) {
   const a = c.xn(0), b = c.xn(1), n = c.xn(2), u8 = c.mem.u8;
+  c.mem.ensure(a, n); c.mem.ensure(b, n);
   for (let k = 0; k < n; k++) {
     const d = u8[a + k] - u8[b + k];
     if (d !== 0) { c.ret(d); return; }
@@ -710,22 +715,32 @@ function h_memcmp(c) {
 }
 function h_memchr(c) {
   const s = c.xn(0), ch = c.xi(1) & 0xff, n = c.xn(2);
-  const k = c.mem.u8.subarray(s, s + n).indexOf(ch);
+  const k = c.mem.bytes(s, n).indexOf(ch);
   c.ret(k < 0 ? 0 : s + k);
 }
 const h_strlen = (c) => c.ret(c.mem.strlen(c.x(0)));
 function h_strnlen(c) {
   const s = c.xn(0), n = c.xn(1), u8 = c.mem.u8;
   let k = 0;
-  while (k < n && u8[s + k] !== 0) k++;
+  while (k < n) {
+    const end = Math.min(n, k + PAGE - (s + k) % PAGE);
+    c.mem.ensure(s + k, end - k);
+    while (k < end && u8[s + k] !== 0) k++;
+    if (k < end) break;
+  }
   c.ret(k);
 }
 function cmpStr(c, a, b, n) {
   const u8 = c.mem.u8;
-  for (let k = 0; k < n; k++) {
-    const x = u8[a + k], y = u8[b + k];
-    if (x !== y) return x - y;
-    if (x === 0) return 0;
+  let k = 0;
+  while (k < n) {
+    const end = Math.min(n, k + PAGE - (a + k) % PAGE, k + PAGE - (b + k) % PAGE);
+    c.mem.ensure(a + k, end - k); c.mem.ensure(b + k, end - k);
+    for (; k < end; k++) {
+      const x = u8[a + k], y = u8[b + k];
+      if (x !== y) return x - y;
+      if (x === 0) return 0;
+    }
   }
   return 0;
 }
@@ -733,16 +748,20 @@ const h_strcmp = (c) => c.ret(cmpStr(c, c.xn(0), c.xn(1), Infinity));
 const h_strncmp = (c) => c.ret(cmpStr(c, c.xn(0), c.xn(1), c.xn(2)));
 function h_strchr(c) {
   const s = c.xn(0), ch = c.xi(1) & 0xff, u8 = c.mem.u8;
-  for (let p = s; ; p++) {
-    if (u8[p] === ch) { c.ret(p); return; }
-    if (u8[p] === 0) { c.ret(0); return; }
+  for (let p = s; ;) {
+    const end = p + PAGE - p % PAGE;
+    c.mem.ensure(p, end - p);
+    for (; p < end; p++) {
+      if (u8[p] === ch) { c.ret(p); return; }
+      if (u8[p] === 0) { c.ret(0); return; }
+    }
   }
 }
 function h_strcpy(c) {
   const d = c.xn(0), s = c.xn(1), u8 = c.mem.u8;
-  let k = 0;
-  while (u8[s + k] !== 0) { u8[d + k] = u8[s + k]; k++; }
-  u8[d + k] = 0;
+  const n = c.mem.strlen(s) + 1;
+  c.mem.ensure(d, n);
+  u8.copyWithin(d, s, s + n);
   c.ret(c.x(0));
 }
 function h_strlcpy(c) {
@@ -750,6 +769,7 @@ function h_strlcpy(c) {
   const len = c.mem.strlen(s);
   if (n > 0) {
     const k = Math.min(len, n - 1);
+    c.mem.ensure(d, k + 1);
     u8.copyWithin(d, s, s + k);
     u8[d + k] = 0;
   }
@@ -760,6 +780,7 @@ function h_strlcat(c) {
   const cur = c.mem.strlen(d), len = c.mem.strlen(s);
   if (cur < n) {
     const k = Math.min(len, n - cur - 1);
+    c.mem.ensure(d + cur, k + 1);
     u8.copyWithin(d + cur, s, s + k);
     u8[d + cur + k] = 0;
   }

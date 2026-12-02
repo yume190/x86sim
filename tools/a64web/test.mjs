@@ -27,7 +27,7 @@ try {
     await page.goto(url);
     await page.selectOption('#program', program);
     let sampling = null, memory = null;
-    if (['spawn', 'portsreg'].includes(program)) {
+    if (process.env.A64WEB_SAMPLE_MEMORY === '1' || ['spawn', 'portsreg'].includes(program)) {
       const cdp = await browser.newBrowserCDPSession();
       const { processInfo } = await cdp.send('SystemInfo.getProcessInfo');
       await cdp.detach();

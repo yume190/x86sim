@@ -51,12 +51,14 @@ class Translator {
     return new Uint8Array(this.mem.buffer, p, len);
   }
 
-  translate(pc, readWord) {
+  translate(pc, readWord, lazyCache = false) {
+    if (lazyCache && this.x.a64_lazy_cache_version?.() !== 1)
+      throw new Error('lazy cache requires a rebuilt browser translator (a64_lazy_cache_version=1)');
     const x = this.x;
     this.readWord = readWord;
     let b;
     try {
-      b = x.a64_translate(BigInt.asUintN(64, BigInt(pc)), MAX_BLOCKS, CHECKED);
+      b = x.a64_translate(BigInt.asUintN(64, BigInt(pc)), MAX_BLOCKS, CHECKED | (lazyCache ? 2 : 0));
     } finally {
       this.readWord = null;
     }

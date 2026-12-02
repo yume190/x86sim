@@ -13,6 +13,8 @@ export const COMMPAGE = 0x3_FFFF_C000;
 export const ARENA_LO = 0x3_0000_0000;
 export const ARENA_HI = COMMPAGE;
 export const MEMORY_PAGES = WINDOW_HI / 0x10000; // 262144 wasm pages
+// Host-only residency metadata. Must match the optional browser backend check in wasm_backend.cpp.
+export const ABSENT_BITMAP = 0x05000000;
 
 export const pageUp = (v) => Math.ceil(v / PAGE) * PAGE;
 
@@ -25,7 +27,7 @@ export function lin(a) {
 }
 
 export class Mem {
-  constructor(memory) {
+  constructor(memory, lazyCache = false, faultBytes = 0x10000) {
     this.memory = memory;
     this.buffer = memory.buffer;
     this.u8 = new Uint8Array(this.buffer);
@@ -33,34 +35,84 @@ export class Mem {
     // ranges ever handed to the guest (zero_map / map_file / arena): everything outside is still pristine zero
     // wasm memory, so zero_map only has to clear what overlaps these
     this.touched = []; // sorted, disjoint [lo, hi)
+    this.lazyCache = lazyCache;
+    this.demandCache = lazyCache;
+    this.faultBytes = Math.max(PAGE, pageUp(faultBytes));
+    this.absent = new Uint8Array(this.buffer, ABSENT_BITMAP, WINDOW_HI / PAGE);
+    this.fileMaps = [];
+    this.cacheStats = { cacheMappedBytes: 0, cacheCopiedBytes: 0, cacheFaults: 0, cacheFaultMs: 0 };
   }
 
-  r64(a) { return this.dv.getBigUint64(lin(a), true); }
-  r32(a) { return this.dv.getUint32(lin(a), true); }
-  r16(a) { return this.dv.getUint16(lin(a), true); }
-  r8(a) { return this.u8[lin(a)]; }
-  w64(a, v) { this.dv.setBigUint64(lin(a), BigInt.asUintN(64, BigInt(v)), true); }
-  w32(a, v) { this.dv.setUint32(lin(a), Number(v) >>> 0, true); }
-  w16(a, v) { this.dv.setUint16(lin(a), v & 0xffff, true); }
-  w8(a, v) { this.u8[lin(a)] = v; }
+  r64(a) { const o = lin(a); this.ensure(o, 8); return this.dv.getBigUint64(o, true); }
+  r32(a) { const o = lin(a); this.ensure(o, 4); return this.dv.getUint32(o, true); }
+  r16(a) { const o = lin(a); this.ensure(o, 2); return this.dv.getUint16(o, true); }
+  r8(a) { const o = lin(a); this.ensure(o, 1); return this.u8[o]; }
+  w64(a, v) { const o = lin(a); this.ensure(o, 8); this.dv.setBigUint64(o, BigInt.asUintN(64, BigInt(v)), true); }
+  w32(a, v) { const o = lin(a); this.ensure(o, 4); this.dv.setUint32(o, Number(v) >>> 0, true); }
+  w16(a, v) { const o = lin(a); this.ensure(o, 2); this.dv.setUint16(o, v & 0xffff, true); }
+  w8(a, v) { const o = lin(a); this.ensure(o, 1); this.u8[o] = v; }
 
-  /** live view of n bytes at a */
-  bytes(a, n) { const o = lin(a); return this.u8.subarray(o, o + n); }
-  write(a, b) { this.u8.set(b, lin(a)); }
+  /** live view of n bytes at a; host reads and writes must fault in pages just like translated accesses */
+  bytes(a, n) { const o = lin(a); this.ensure(o, n); return this.u8.subarray(o, o + n); }
+  write(a, b) { this.bytes(a, b.length).set(b); }
+
+  ensure(a, n) {
+    if (!this.lazyCache || n === 0) return;
+    const lo = Math.floor(a / PAGE), hi = Math.floor((a + n - 1) / PAGE);
+    for (let p = lo; p <= hi; p++) if (this.absent[p]) this.pageIn(p * PAGE);
+  }
+
+  pageIn(a) {
+    const m = this.fileMaps.find(m => a >= m.lo && a < m.hi);
+    if (!m) throw new Error(`absent cache page without backing at ${a.toString(16)}`);
+    const t0 = performance.now();
+    const stop = Math.min(m.hi, Math.floor(a / this.faultBytes) * this.faultBytes + this.faultBytes);
+    // Never refetch resident pages: they may contain private dyld fixups or guest writes.
+    let end = a + PAGE;
+    while (end < stop && this.absent[end / PAGE]) end += PAGE;
+    const off = m.off + a - m.lo;
+    const expected = Math.max(0, Math.min(end - a, m.bytesEnd - a, m.size - off));
+    if (expected) {
+      const got = m.readInto(off, expected, this.u8.subarray(a, a + expected));
+      if (got !== expected) throw new Error(`short cache fault read at ${off}: ${got}/${expected}`);
+    }
+    this.u8.fill(0, a + expected, end);
+    // Publish only after the entire read succeeds; an HTTP error unwinds the guest access instead of reading zeros.
+    this.absent.fill(0, a / PAGE, end / PAGE);
+    this.markTouched(a, end);
+    this.cacheStats.cacheCopiedBytes += expected;
+    this.cacheStats.cacheFaults++;
+    this.cacheStats.cacheFaultMs += performance.now() - t0;
+  }
+
+  dropFileMaps(lo, hi) {
+    this.absent.fill(0, lo / PAGE, hi / PAGE);
+    this.fileMaps = this.fileMaps.flatMap(m => {
+      if (m.hi <= lo || m.lo >= hi) return [m];
+      const keep = [];
+      if (m.lo < lo) keep.push({ ...m, hi: lo });
+      if (m.hi > hi) keep.push({ ...m, lo: hi, off: m.off + hi - m.lo });
+      return keep;
+    });
+  }
 
   /** NUL-terminated string at a (UTF-8); "(null)" for a null pointer, as the native host prints it */
   cstr(a) {
     const o = lin(a);
     if (o === 0) return '(null)';
-    let e = o;
-    while (this.u8[e] !== 0) e++;
-    return new TextDecoder().decode(this.u8.subarray(o, e));
+    return new TextDecoder().decode(this.bytes(o, this.strlen(o)));
   }
   strlen(a) {
     const o = lin(a);
     let e = o;
-    while (this.u8[e] !== 0) e++;
-    return e - o;
+    while (true) {
+      const end = e + PAGE - e % PAGE;
+      this.ensure(e, end - e);
+      while (e < end) {
+        if (this.u8[e] === 0) return e - o;
+        e++;
+      }
+    }
   }
 
   /** NUL-terminated copy at a fresh arena address */
@@ -76,6 +128,7 @@ export class Mem {
     const lo = Math.floor(lin(a) / PAGE) * PAGE;
     const hi = pageUp(lin(a) + Number(n));
     if (hi > WINDOW_HI) throw new Error(`zero_map ${lo.toString(16)}+${(hi - lo).toString(16)} beyond the 16 GB memory`);
+    this.dropFileMaps(lo, hi);
     this.clear(lo, hi);
     this.markTouched(lo, hi);
   }
@@ -104,12 +157,23 @@ export class Mem {
    *  bytes into dst (a live view of guest memory) and returns how many it could (a file shorter than n); the rest of
    *  the page range is zeroed. The previous content is overwritten by the copy, not cleared first (the dyld cache is
    *  3.7 GB). */
-  mapFile(a, n, off, readInto) {
+  mapFile(a, n, off, readInto, file = null) {
     const o = lin(a);
     if (o % PAGE !== 0 || off % PAGE !== 0) return false;
     const end = pageUp(o + Number(n));
     if (end > WINDOW_HI) return false;
+    const isCache = file?.path.includes('/com.apple.dyld/dyld_sim_shared_cache_');
+    this.dropFileMaps(o, end);
+    if (isCache) this.cacheStats.cacheMappedBytes += Number(n);
+    if (isCache && this.demandCache) {
+      // Do not clear a large anonymous reservation here. The absent bits hide all old contents, and pageIn
+      // overwrites every byte (including the file tail) before publishing residency, even after MAP_FIXED.
+      this.fileMaps.push({ lo: o, hi: end, off, readInto, size: file.size, bytesEnd: o + Number(n) });
+      this.absent.fill(1, o / PAGE, end / PAGE);
+      return true;
+    }
     const got = readInto(off, Number(n), this.u8.subarray(o, o + Number(n)));
+    if (isCache) this.cacheStats.cacheCopiedBytes += got;
     this.clear(o + got, end);
     this.markTouched(o, end);
     return true;

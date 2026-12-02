@@ -90,6 +90,8 @@ async function run(request) {
   while (kernel.suspended && !kernel.signal) { kernel.takeBell(); if (kernel.suspended && !kernel.signal) kernel.wait(); }
   const t0 = performance.now();
   const stats = { program, pid };
+  const cacheMode = request.cache ?? 'lazy';
+  stats.cacheMode = cacheMode;
   const dec = { 1: new TextDecoder(), 2: new TextDecoder() };
   const io = {
     stdout: (b) => post({ type: 'stdout', text: dec[1].decode(b, { stream: true }) }),
@@ -112,6 +114,7 @@ async function run(request) {
     if (vm) {
       stats.memory64Bytes = vm.mem.buffer.byteLength;
       stats.mappedBytes = vm.mem.touched.reduce((n, [lo, hi]) => n + hi - lo, 0);
+      Object.assign(stats, vm.mem.cacheStats);
     }
     return stats;
   };
@@ -130,7 +133,9 @@ async function run(request) {
     } catch (e) {
       throw new Error(`cannot create a 16 GB memory64 (${e.message}): this page needs a browser with WebAssembly memory64`);
     }
-    const mem = new Mem(memory);
+    if (!['eager', 'checked', 'lazy'].includes(cacheMode)) throw new Error(`unknown cache mode: ${cacheMode}`);
+    const mem = new Mem(memory, cacheMode !== 'eager');
+    mem.demandCache = cacheMode === 'lazy';
     vm = new Vm(mem, memory, translator, trace, io.trace);
     const sys = new Sys(vm, fs, io, trace);
     Object.assign(sys, { pid, ppid, kernel });

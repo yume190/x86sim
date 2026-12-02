@@ -21,6 +21,8 @@ extern "C" { uint8_t a64_scratch[128]; }
 extern "C" EXPORT("a64_malloc") void *a64_malloc(size_t n) { return malloc(n); }
 extern "C" EXPORT("a64_free") void a64_free(void *p) { free(p); }
 
+// Browser capability guard: never run lazy mappings with an older translator that ignores the residency flag.
+extern "C" EXPORT("a64_lazy_cache_version") uint32_t a64_lazy_cache_version() { return 1; }
 extern "C" EXPORT("a64_translate") a64wasm_batch *a64_translate(uint64_t pc, uint32_t max_blocks, int checked) {
     return a64wasm_translate(nullptr, read32_cb, pc, max_blocks, checked);
 }

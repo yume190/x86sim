@@ -53,6 +53,7 @@ export class Vm {
         // CNTVCT_EL0 at the 24 MHz CNTFRQ the translated code reports
         cntpct: () => BigInt(Math.floor(performance.now() * 24000)),
         svc: (imm) => { this.stats.svcs++; this.sys.svc(imm >>> 0); },
+        pagein: (a, n) => mem.ensure(Number(a), n),
         ...helpers,
       },
     };
@@ -103,7 +104,7 @@ export class Vm {
     const base = this.table.length;
     const mem = this.mem;
     const t = this.translator.translate(pc,
-      (a) => (a >= BigInt(WINDOW_LO) && a + 4n <= BigInt(WINDOW_HI) ? mem.r32(a) : null));
+      (a) => (a >= BigInt(WINDOW_LO) && a + 4n <= BigInt(WINDOW_HI) ? mem.r32(a) : null), mem.lazyCache);
     const n = t.pcs.length;
     const t1 = performance.now();
     let module;

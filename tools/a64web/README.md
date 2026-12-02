@@ -69,12 +69,57 @@ Each process owns one memory64 of 16 GiB (262144 pages; the native a64sim uses 6
 | 12 GB - 16 GB | arena: dyld_sim, stacks, anonymous mappings |
 | 0x3FFFFC000 | the arm64 commpage (natively 0xFFFFFC000: the translator moves those accesses, `A64WASM_COMMPAGE_AT`) |
 
-The browser copies the 3.7 GB shared cache into each process's memory through the server. The page reports each
-process's memory64 reservation and union of mapped guest ranges; mapped bytes are logical ranges, not an RSS
-measurement. `memory-probe.mjs` separately measures reservations and renderer RSS. On the tested Chromium, eight
-Workers simultaneously reserved 16 GiB each; writing 64 MiB in each raised renderer RSS by 512 MiB. This establishes
-that multiple 16 GiB reservations work; it does not claim a maximum Worker count. Every process maps its own runtime
-cache, so actual concurrent guest workloads consume several GiB per process. Exit and exec terminate the old Worker.
+Cache loading has three URL modes: `?cache=lazy` (the default, demand paging), `?cache=eager` (copies each complete
+mapping), and `?cache=checked` (eager loading with the same residency checks as lazy mode, for overhead
+measurements). Modes propagate to spawned and exec'd processes. Rebuild the browser translator before using lazy
+or checked mode; the optional backend flag is off for a64sim.
+
+The default mode passes all eight `test.mjs` programs (hello, neonfp, threads, mach, cgdraw, simfb, spawn, portsreg).
+Spawn's three processes copy 8.47, 8.47 and 0.45 MiB of cache respectively (the last is killed during startup).
+Portsreg copies 8.47 MiB in the parent and 8.47 MiB in each of the child's two exec images; exec releases the old
+Worker. The native `a64sim` regression suite remains **79 passed, 0 failed**. With the browser residency option
+off, scalar load/store and SIMD fixture modules are byte-identical to the previous browser translator's output.
+
+Lazy mode records immutable cache-file mappings without copying their contents. A host-only byte table at
+`0x05000000` marks absent 16 KiB pages; every translated load/store/atomic access checks the first and last page.
+On a miss, `a64.pagein` synchronously reads a bounded run of absent pages (up to 64 KiB) using HTTP Range XHR,
+copies them into the private memory64, and clears their absent bits only after the complete response arrives.
+Short reads and HTTP failures throw before the guest access executes. File-tail zero fill follows the original
+mapping's size. Host memory helpers and instruction translation use the same miss path. Already resident pages
+are never overwritten by prefetch, preserving private dyld fixups and guest writes; remap/unmap invalidates the
+backing metadata. `node tools/a64web/cache-test.mjs <server URL>` checks translated reads, crossing stores/SIMD,
+remapping, unmapping, and failed-read recovery.
+
+Each process reports `cacheMappedBytes` (logical file mappings), `cacheCopiedBytes` (file bytes copied into its
+memory64), `cacheFaults`, `cacheFaultMs`, and `dyldCacheReadBytes` (all cache-file reads, including metadata).
+Demand-paged cache pages remain private; this prototype does not share physical cache pages between Workers.
+`mappedBytes` counts the union of ranges handed to the guest or populated by faults, not resident RSS.
+`memory-probe.mjs` separately measures reservations and renderer RSS. Eight Workers simultaneously reserved
+16 GiB each; writing 64 MiB in each raised renderer RSS by 512 MiB. Exit and exec terminate the old Worker.
+
+Chromium 148 headless, M3 Max, one process at a time (single runs; `A64WEB_SAMPLE_MEMORY=1` enables the 100 ms
+renderer RSS sampler in `test.mjs`; RSS includes both the UI and guest renderer, plus translator/modules):
+
+| program | eager total | lazy total | eager cache copied / fetched | lazy cache copied / fetched | renderer peak RSS eager / lazy |
+|---|---:|---:|---:|---:|---:|
+| hello | 5.217 s | 0.994 s | 3582.41 / 3583.50 MiB | 8.20 / 9.29 MiB | 4.75 / 0.51 GiB |
+| cgdraw | 9.908 s | 8.399 s | 3582.41 / 3583.50 MiB | 65.95 / 67.04 MiB | 5.08 / 1.23 GiB |
+
+Both programs match stdout/status; cgdraw's 29,294-byte PNG matches a64sim. Hello faults 219 times, cgdraw 1811.
+`cache-bench.mjs` alternates nine warm samples of 16 million translated loads: median 73.595 ms without residency
+checks and 89.090 ms with them, or **0.968 ns extra per load**. This is a hot, repeated-address loop, not a boot
+prediction. In the real cgdraw workload, main+exit took 2.849 s eager versus 3.090 s checked (+8.5%); total time is
+also affected by cache-file I/O and translation. Proving a repeated address resident within a block, or checking
+the second page only for a crossing access, could reduce the added work.
+
+For the measured 29-process a64sim home screen, a 16 KiB-demand projection is 2.4 GB of private cache pages plus
+390 MB of other guest pages and 29 MiB of residency tables (about 2.82 GB), instead of roughly 104 GB of eager
+cache copies. The prototype's 64 KiB forward read-ahead may fetch/populate up to four pages per demanded page:
+2.4–9.6 GB of aggregate cache traffic/pages, plus metadata and other memory. These are projections from native
+resident pages, not a measured browser boot; pages retained since startup and speculative translation can differ.
+Sharing one read-only cache with copy-on-write would reduce duplicate pages further, but requires selecting a
+different memory on loads and handling every store's private copy. Recorded page lists could reduce XHR stalls,
+but still need this complete miss path when a workload differs from its recording.
 
 ## Drawing with Apple's frameworks
 

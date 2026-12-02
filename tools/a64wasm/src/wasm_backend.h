@@ -22,6 +22,7 @@ enum class Mode {
 struct BackendOptions {
     Mode mode = Mode::Aot;
     bool checked_memory = true;  // bounds-check every guest access against the window (fault instead of aliasing)
+    bool lazy_cache = false;     // browser only: fault absent file pages through a64.pagein before any access
     bool tail_calls = true;      // block linking; off: every block returns to the dispatcher loop
     bool count_blocks = false;   // CpuState.block_count += 1 per block entered
     size_t drop_every = 0;       // test of the hybrid path: every Nth translated block gets no WASM code (0: none)

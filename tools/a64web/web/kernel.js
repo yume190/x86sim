@@ -54,7 +54,7 @@ class Session {
     const name = p.spec.path.slice(p.spec.path.lastIndexOf('/') + 1);
     worker.postMessage({ program: name, path: p.spec.path, args: p.spec.argv?.slice(1) ?? [],
       argv: p.spec.argv, env: p.spec.env, files: p.spec.files, pid: p.pid, ppid: p.parent || 1,
-      doorbell: p.doorbell, trace: this.request.trace });
+      doorbell: p.doorbell, trace: this.request.trace, cache: this.request.cache });
   }
   reply(mailbox, result) {
     const data = encode(result), control = new Int32Array(mailbox, 0, 4);

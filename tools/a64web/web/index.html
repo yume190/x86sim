@@ -163,7 +163,8 @@ $('run').onclick = () => {
     document.body.dataset.done = `${program}:${sameOut && sameRc && sameImage ? 'match' : 'mismatch'}`;
     $('run').disabled = false;
   };
-  worker.postMessage({ program, args, trace: $('trace').checked });
+  const cache = new URLSearchParams(location.search).get('cache') ?? 'lazy';
+  worker.postMessage({ program, args, trace: $('trace').checked, cache });
 };
 </script>
 </html>
